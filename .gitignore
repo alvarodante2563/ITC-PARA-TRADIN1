@@ -1,0 +1,20 @@
+# ---- Datos de runtime (NUNCA subir) ----
+data/
+logs/
+bin/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.*
+
+# ---- Binarios compilados ----
+*.exe
+*.exe~
+/otc-predictor
+
+# ---- SO / editores ----
+.DS_Store
+Thumbs.db
+*.tmp
+*~

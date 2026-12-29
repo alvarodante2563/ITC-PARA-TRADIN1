@@ -4,7 +4,11 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
+	"sync"
+	"time"
 
+	"otc-predictor/internal/persistence"
 	"otc-predictor/internal/predictor"
 	"otc-predictor/internal/storage"
 	"otc-predictor/internal/tracker"
@@ -32,6 +36,12 @@ func NewServer(
 ) *Server {
 	app := fiber.New(fiber.Config{
 		AppName: "OTC Predictor API",
+		// Hardening: bound every request so a slow client or a heavy endpoint
+		// cannot hold connections indefinitely.
+		ReadTimeout:    15 * time.Second,
+		WriteTimeout:   120 * time.Second, // backtests can be CPU-heavy
+		IdleTimeout:    60 * time.Second,
+		ReadBufferSize: 4096,
 	})
 
 	// Middleware
@@ -42,6 +52,8 @@ func NewServer(
 			AllowHeaders: "Origin, Content-Type, Accept",
 		}))
 	}
+
+	app.Use(rateLimitMiddleware())
 
 	app.Use(logger.New(logger.Config{
 		Format: "[${time}] ${status} - ${method} ${path} (${latency})\n",
@@ -54,6 +66,51 @@ func NewServer(
 		handler: handler,
 		config:  config,
 	}
+}
+
+// SetPersistence attaches the persistence layer to the handlers (optional).
+func (s *Server) SetPersistence(db *persistence.DB) { s.handler.SetDB(db) }
+
+// rateLimitMiddleware applies a simple per-IP fixed-window rate limit to API
+// requests. The dashboard polls a handful of endpoints; 300 req/min per IP is
+// generous for a single user and blocks runaway clients.
+func rateLimitMiddleware() fiber.Handler {
+	const limit = 300
+	const window = time.Minute
+
+	var (
+		mu      sync.Mutex
+		buckets = make(map[string]*rateBucket)
+	)
+
+	return func(c *fiber.Ctx) error {
+		if !strings.HasPrefix(c.Path(), "/api/") {
+			return c.Next()
+		}
+
+		ip := c.IP()
+		now := time.Now()
+
+		mu.Lock()
+		b, ok := buckets[ip]
+		if !ok || now.Sub(b.windowStart) > window {
+			b = &rateBucket{windowStart: now, count: 0}
+			buckets[ip] = b
+		}
+		b.count++
+		count := b.count
+		mu.Unlock()
+
+		if count > limit {
+			return c.Status(429).JSON(fiber.Map{"error": "rate limit exceeded"})
+		}
+		return c.Next()
+	}
+}
+
+type rateBucket struct {
+	windowStart time.Time
+	count       int
 }
 
 // SetupRoutes configures all API routes
@@ -71,8 +128,26 @@ func (s *Server) SetupRoutes() {
 	api.Get("/best-markets", s.handler.GetBestMarkets)
 
 	// Predictions
-	api.Get("/predict/:market/:duration", s.handler.GetPrediction)
+	// NOTE: the static /predict/all/:duration route must be registered before
+	// /predict/:market/:duration, otherwise "all" is captured as a market name.
 	api.Get("/predict/all/:duration", s.handler.GetAllPredictions)
+	api.Get("/predict/:market/:duration", s.handler.GetPrediction)
+
+	// Indicator history & historical backtest
+	api.Get("/indicators/:market/:duration", s.handler.GetIndicatorHistory)
+	api.Get("/backtest/:market/:duration", s.handler.RunBacktest)
+
+	// Full-history directional drift analysis (read-only)
+	api.Get("/drift/:market/:duration", s.handler.GetDrift)
+
+	// Duration optimization (read-only)
+	api.Get("/optimize/:market", s.handler.GetOptimizeDuration)
+
+	// Final trade recommendation (decision-support, read-only)
+	api.Get("/decision/:market/:duration", s.handler.GetDecision)
+
+	// Operational metrics
+	api.Get("/metrics", s.handler.Metrics)
 
 	// Statistics
 	api.Get("/stats", s.handler.GetAllStats)
@@ -86,6 +161,10 @@ func (s *Server) SetupRoutes() {
 	if s.config.WebSocketEnabled {
 		api.Get("/stream/:market", websocket.New(s.handler.WebSocketHandler))
 	}
+
+	// Operational probes (outside /api so monitoring can hit them directly)
+	s.app.Get("/live", s.handler.Live)
+	s.app.Get("/ready", s.handler.Ready)
 
 	// Serve dashboard at root
 	s.app.Get("/", func(c *fiber.Ctx) error {

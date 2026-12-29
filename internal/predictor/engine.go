@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"otc-predictor/internal/candles"
+	"otc-predictor/internal/payout"
 	"otc-predictor/internal/storage"
 	"otc-predictor/internal/strategy"
 	"otc-predictor/internal/tracker"
@@ -15,11 +16,18 @@ import (
 	"github.com/google/uuid"
 )
 
+// PredictionGenerator is the strategy contract used by the engine. The
+// interface exists so tests can inject deterministic scripted strategies.
+type PredictionGenerator interface {
+	GeneratePrediction(market string, ticks []types.Tick, duration int) types.Prediction
+}
+
 // Engine is the main prediction engine
 type Engine struct {
 	storage          *storage.MemoryStorage
-	strategy         *strategy.CombinedStrategy
+	strategy         PredictionGenerator
 	tracker          *tracker.ResultTracker
+	payoutProvider   *payout.Provider
 	config           types.Config
 	cache            map[string]*CachedPrediction
 	cacheMu          sync.RWMutex
@@ -34,12 +42,14 @@ type CachedPrediction struct {
 	Timestamp  time.Time
 }
 
-// NewEngine creates a new prediction engine
-func NewEngine(storage *storage.MemoryStorage, config types.Config, tracker *tracker.ResultTracker) *Engine {
+// NewEngine creates a new prediction engine. pay may be nil (disables real
+// payout lookups in the backtest).
+func NewEngine(storage *storage.MemoryStorage, config types.Config, tracker *tracker.ResultTracker, pay *payout.Provider) *Engine {
 	return &Engine{
 		storage:          storage,
 		strategy:         strategy.NewCombinedStrategy(config.Strategy),
 		tracker:          tracker,
+		payoutProvider:   pay,
 		config:           config,
 		cache:            make(map[string]*CachedPrediction),
 		requestCounter:   make(map[string]int),
@@ -47,8 +57,15 @@ func NewEngine(storage *storage.MemoryStorage, config types.Config, tracker *tra
 	}
 }
 
+// SetPayoutProvider attaches the real-payout provider (optional).
+func (e *Engine) SetPayoutProvider(pay *payout.Provider) { e.payoutProvider = pay }
+
 // Predict generates a timeframe-aware prediction
 func (e *Engine) Predict(market string, duration int) (types.Prediction, error) {
+	// Always detach from caller memory (Fiber's c.Params points into a reused
+	// request buffer; storing it in caches/tracker corrupted market names).
+	market = strings.Clone(market)
+
 	// Check rate limit
 	if !e.checkRateLimit(market) {
 		return types.Prediction{}, fmt.Errorf("rate limit exceeded for %s", market)
@@ -66,6 +83,16 @@ func (e *Engine) Predict(market string, duration int) (types.Prediction, error) 
 
 	// Get market type
 	marketType := getMarketTypeHelper(market)
+
+	// Validated structural edge: only crash/boom have one (structural drift).
+	// Volatility/forex signals come from the indicator strategy, which is NOT
+	// validated (win rate below break-even) — flag them so an UP/DOWN there is
+	// not mistaken for a real opportunity.
+	edgeValidated := marketType == "crash_boom"
+	edgeNote := ""
+	if !edgeValidated {
+		edgeNote = "sin ventaja validada: la estrategia de indicadores rinde bajo el break-even (~50%); no es una oportunidad confiable"
+	}
 
 	// Get timeframe configuration
 	tfConfig := candles.GetTimeframeConfig(duration, marketType)
@@ -90,9 +117,11 @@ func (e *Engine) Predict(market string, duration int) (types.Prediction, error) 
 			Confidence: 0,
 			Reason: fmt.Sprintf("Collecting data: %d/%d ticks (~%d min remaining)",
 				len(ticks), minRequired, minutesNeeded),
-			Duration:   duration,
-			Timestamp:  time.Now(),
-			DataPoints: len(ticks),
+			Duration:      duration,
+			Timestamp:     time.Now().UTC(),
+			DataPoints:    len(ticks),
+			EdgeValidated: edgeValidated,
+			EdgeNote:      edgeNote,
 		}, nil
 	}
 
@@ -103,19 +132,45 @@ func (e *Engine) Predict(market string, duration int) (types.Prediction, error) 
 	valid, reason := candles.ValidateCandles(candleData, tfConfig.MinCandles)
 	if !valid {
 		return types.Prediction{
-			Market:     market,
-			MarketType: marketType,
-			Direction:  "NONE",
-			Confidence: 0,
-			Reason:     fmt.Sprintf("Data quality issue: %s (candles: %d/%d)", reason, len(candleData), tfConfig.MinCandles),
-			Duration:   duration,
-			Timestamp:  time.Now(),
-			DataPoints: len(ticks),
+			Market:        market,
+			MarketType:    marketType,
+			Direction:     "NONE",
+			Confidence:    0,
+			Reason:        fmt.Sprintf("Data quality issue: %s (candles: %d/%d)", reason, len(candleData), tfConfig.MinCandles),
+			Duration:      duration,
+			Timestamp:     time.Now().UTC(),
+			DataPoints:    len(ticks),
+			EdgeValidated: edgeValidated,
+			EdgeNote:      edgeNote,
 		}, nil
 	}
 
+	// Keep only the most recent candles for indicator calculation.
+	if len(candleData) > maxAnalysisCandles {
+		candleData = candleData[len(candleData)-maxAnalysisCandles:]
+	}
+
+	// The strategy must see only CONFIRMED candles: the last bucket may still
+	// be forming (its close is in the future). This mirrors the backtest,
+	// which evaluates signals at candle closes.
+	if len(candleData) < 2 {
+		return types.Prediction{
+			Market:        market,
+			MarketType:    marketType,
+			Direction:     "NONE",
+			Confidence:    0,
+			Reason:        "Collecting data: no confirmed candle yet",
+			Duration:      duration,
+			Timestamp:     time.Now().UTC(),
+			DataPoints:    len(ticks),
+			EdgeValidated: edgeValidated,
+			EdgeNote:      edgeNote,
+		}, nil
+	}
+	confirmedCandles := candleData[:len(candleData)-1]
+
 	// Convert candles back to ticks for indicator calculation
-	candleTicks := candles.CandlesToTicks(candleData)
+	candleTicks := candles.CandlesToTicks(confirmedCandles)
 
 	// Generate prediction with timeframe-aware config
 	prediction := e.strategy.GeneratePrediction(
@@ -125,9 +180,19 @@ func (e *Engine) Predict(market string, duration int) (types.Prediction, error) 
 	)
 	prediction.ID = uuid.New().String()
 	prediction.MarketType = marketType
+	prediction.EdgeValidated = edgeValidated
+	prediction.EdgeNote = edgeNote
+
+	// The signal belongs to the latest CONFIRMED candle close; all downstream
+	// timing (entry, expiry, resolution) is derived from this epoch, never
+	// from the local clock.
+	lastCandle := confirmedCandles[len(confirmedCandles)-1]
+	signalClose := lastCandle.Timestamp.Add(tfConfig.CandlePeriod)
+	prediction.SignalEpoch = signalClose.Unix()
+	prediction.Timestamp = signalClose
 
 	// Quality boost for good data
-	if len(candleData) >= tfConfig.MinCandles*2 {
+	if len(confirmedCandles) >= tfConfig.MinCandles*2 {
 		prediction.Confidence *= 1.05 // 5% boost for abundant data
 		if prediction.Confidence > 0.95 {
 			prediction.Confidence = 0.95
@@ -137,10 +202,9 @@ func (e *Engine) Predict(market string, duration int) (types.Prediction, error) 
 	// Cache it with longer timeout for longer durations
 	e.addToCache(cacheKey, prediction)
 
-	// Track if it's a real prediction
+	// Track if it's a real prediction (tracker dedupes per candle close)
 	if prediction.Direction != "NONE" {
-		currentPrice := e.storage.GetLatestPrice(market)
-		e.tracker.TrackPrediction(prediction, currentPrice)
+		e.tracker.TrackPrediction(prediction, prediction.SignalEpoch)
 	}
 
 	return prediction, nil
@@ -254,6 +318,9 @@ func (e *Engine) GetStats(market string) *types.Stats {
 func (e *Engine) GetAllStats() map[string]*types.Stats {
 	return e.storage.GetAllStats()
 }
+
+// GetMarketType is the exported market-type classification.
+func GetMarketType(market string) string { return getMarketTypeHelper(market) }
 
 // getMarketTypeHelper determines market type
 func getMarketTypeHelper(market string) string {

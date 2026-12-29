@@ -638,12 +638,150 @@
             font-size: 1em;
             font-weight: 500;
         }
+
+        .indicator-panel {
+            background: white;
+            border-radius: 15px;
+            padding: 25px;
+            margin-bottom: 25px;
+            box-shadow: 0 6px 18px rgba(0,0,0,0.12);
+        }
+
+        .indicator-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 15px;
+            flex-wrap: wrap;
+            margin-bottom: 15px;
+        }
+
+        .indicator-title {
+            font-size: 1.25em;
+            font-weight: 700;
+            color: #1e293b;
+            display: flex;
+            align-items: center;
+        }
+
+        .indicator-controls {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+
+        .indicator-controls select {
+            padding: 8px 12px;
+            font-size: 0.95em;
+            min-width: 170px;
+            border-color: #cbd5e1;
+        }
+
+        .indicator-canvas-wrap {
+            width: 100%;
+            background: #f8fafc;
+            border-radius: 10px;
+            padding: 8px;
+            box-sizing: border-box;
+        }
+
+        #indicatorChart {
+            width: 100%;
+            height: 220px;
+            display: block;
+        }
+
+        .indicator-table-wrap {
+            max-height: 320px;
+            overflow: auto;
+            margin-top: 15px;
+            border: 1px solid #e2e8f0;
+            border-radius: 10px;
+        }
+
+        .indicator-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.85em;
+        }
+
+        .indicator-table th {
+            position: sticky;
+            top: 0;
+            background: #f1f5f9;
+            color: #475569;
+            text-align: right;
+            padding: 8px 10px;
+            font-weight: 700;
+            white-space: nowrap;
+            z-index: 1;
+        }
+
+        .indicator-table td {
+            padding: 7px 10px;
+            text-align: right;
+            border-top: 1px solid #f1f5f9;
+            color: #1e293b;
+            white-space: nowrap;
+        }
+
+        .indicator-table th:first-child,
+        .indicator-table td:first-child {
+            text-align: left;
+        }
+
+        .indicator-table tr:nth-child(even) td {
+            background: #f8fafc;
+        }
+
+        .backtest-summary {
+            margin-top: 15px;
+            padding: 14px 16px;
+            border-radius: 10px;
+            background: #f8fafc;
+            border-left: 4px solid #667eea;
+            color: #334155;
+            font-size: 0.9em;
+            line-height: 1.6;
+        }
+
+        .backtest-summary strong {
+            color: #1e293b;
+        }
+
+        .bt-good { color: #059669; font-weight: 700; }
+        .bt-bad { color: #dc2626; font-weight: 700; }
+
+        .indicator-empty {
+            padding: 30px;
+            text-align: center;
+            color: #64748b;
+        }
+
+        .stale-badge {
+            display: inline-block;
+            margin-left: 6px;
+            padding: 2px 8px;
+            border-radius: 10px;
+            background: #fef3c7;
+            color: #b45309;
+            font-size: 0.7em;
+            font-weight: 700;
+        }
+
+        .feed-lag {
+            margin-left: 10px;
+            color: rgba(255,255,255,0.85);
+            font-size: 0.85em;
+        }
     </style>
 </head>
 <body>
     <div class="container">
         <h1>🚀 OTC Predictor Dashboard</h1>
         <div class="subtitle" id="modeSubtitle">Ultra-Fast Multi-Mode Trading System</div>
+        <div class="subtitle feed-lag" id="feedStatus" style="margin-top:4px;"></div>
 
         <!-- Alert Banner -->
         <div class="alert-banner success" id="alertBanner" style="display: none;">
@@ -661,11 +799,11 @@
                 </button>
                 <button class="mode-btn" onclick="selectMode('forex')" id="mode-forex">
                     💱 Forex
-                    <span class="badge">28 Currency Pairs</span>
+                    <span class="badge">8 Currency Pairs</span>
                 </button>
                 <button class="mode-btn" onclick="selectMode('both')" id="mode-both">
                     🚀 All Markets
-                    <span class="badge">39 Total Markets</span>
+                    <span class="badge">19 Total Markets</span>
                 </button>
             </div>
         </div>
@@ -717,6 +855,27 @@
             </div>
         </div>
 
+        <!-- Technical Indicators & Backtest Panel -->
+        <div class="indicator-panel">
+            <div class="indicator-header">
+                <div class="indicator-title">
+                    <span class="live-indicator"></span>
+                    📈 Indicadores técnicos e historial
+                </div>
+                <div class="indicator-controls">
+                    <select id="indicatorMarket" onchange="onIndicatorMarketChange()"></select>
+                    <select id="indicatorDuration" onchange="loadIndicatorPanel()"></select>
+                </div>
+            </div>
+            <div class="indicator-canvas-wrap">
+                <canvas id="indicatorChart" height="220"></canvas>
+            </div>
+            <div class="indicator-table-wrap" id="indicatorTableWrap">
+                <div class="indicator-empty">Cargando indicadores…</div>
+            </div>
+            <div class="backtest-summary" id="backtestSummary">Backtest: cargando…</div>
+        </div>
+
         <div class="timestamp" id="lastUpdate"></div>
     </div>
 
@@ -726,20 +885,21 @@
         let marketAnalysisData = new Map();
         let firstLoadComplete = false;
 
-        function selectMode(mode) {
+        async function selectMode(mode) {
             currentMode = mode;
             
             document.querySelectorAll('.mode-btn').forEach(btn => btn.classList.remove('active'));
             document.getElementById(`mode-${mode}`).classList.add('active');
             
             const subtitles = {
-                'synthetics': '⚡ Trading Synthetic Indices - Signals in 30-60 seconds!',
-                'forex': '💱 Trading Forex Pairs - Signals in 15-20 minutes (52%+ confidence)',
-                'both': '🚀 Trading All Markets - Maximum Opportunities!'
+                'synthetics': '⚡ Índices sintéticos - velas de 5-30 s según duración',
+                'forex': '💱 Pares forex - velas de 1-5 min según duración',
+                'both': '🚀 Todos los mercados - sintéticos + forex'
             };
             document.getElementById('modeSubtitle').textContent = subtitles[mode];
             
-            loadMarkets();
+            await loadMarkets();
+            refreshIndicatorMarkets();
             loadAllMarketsAnalysis();
             loadBestMarkets();
 
@@ -827,7 +987,7 @@
             const html = markets.map(market => {
                 const analysis = marketAnalysisData.get(market.market);
                 if (!analysis) {
-                    return createMarketCell(market.market, 'waiting', null);
+                    return createMarketCell(market.market, 'waiting', null, market);
                 }
 
                 let status = 'waiting';
@@ -835,19 +995,19 @@
                     status = 'collecting';
                 } else if (analysis.direction === 'NONE') {
                     status = 'analyzing';
-                } else if (analysis.confidence >= 0.52) { // ✅ NEW: 52% threshold
+                } else if (analysis.direction !== 'NONE') {
                     status = 'ready';
                 } else {
                     status = 'low-quality';
                 }
 
-                return createMarketCell(market.market, status, analysis);
+                return createMarketCell(market.market, status, analysis, market);
             }).join('');
 
             container.innerHTML = html;
         }
 
-        function createMarketCell(market, status, analysis) {
+        function createMarketCell(market, status, analysis, marketInfo) {
             const marketType = getMarketType(market);
             const emoji = marketType === 'forex' ? '💱' : marketType === 'crash_boom' ? '💥' : '⚡';
             
@@ -856,6 +1016,11 @@
             let qualityScore = 0;
             let direction = '';
             let dataProgress = '';
+
+            // Feed freshness badge (from /api/markets: tick_age_seconds / stale)
+            const staleBadge = (marketInfo && marketInfo.stale)
+                ? `<span class="stale-badge" title="Último tick hace ${marketInfo.tick_age_seconds ?? '?'}s">⚠️ STALE ${marketInfo.tick_age_seconds ?? '?'}s</span>`
+                : '';
 
             if (analysis) {
                 qualityScore = calculateQualityScoreClient(analysis);
@@ -900,6 +1065,7 @@
                         ${emoji}
                         <span>${market}</span>
                         <span class="market-type-badge badge-${marketType}">${marketType.toUpperCase()}</span>
+                        ${staleBadge}
                     </div>
                     <div class="market-status">
                         <span class="status-icon ${iconClass}"></span>
@@ -969,7 +1135,7 @@
                 if (analysis) {
                     if (analysis.reason && analysis.reason.includes('Collecting data')) {
                         collecting++;
-                    } else if (analysis.direction !== 'NONE' && analysis.confidence >= 0.52) { // ✅ NEW: 52%
+                    } else if (analysis.direction !== 'NONE') {
                         ready++;
                     } else {
                         analyzing++;
@@ -1005,7 +1171,7 @@
                         <div class="emoji">💤</div>
                         <div style="font-weight: 600;">No high-quality signals yet</div>
                         <div style="margin-top: 15px; font-size: 0.9em; color: #94a3b8;">
-                            Analyzed ${data.total_analyzed || 0} markets • Waiting for 52%+ confidence
+                            Analyzed ${data.total_analyzed || 0} markets • Waiting for signals above the configured minimum confidence
                         </div>
                     </div>
                 `;
@@ -1104,13 +1270,371 @@
             document.getElementById('lastUpdate').textContent = `⏰ Last updated: ${now}`;
         }
 
-        // Initialize with forex mode (best for testing optimizations)
-        selectMode('forex');
-        loadMarkets();
-        
+        // ==================== INDICATOR HISTORY & BACKTEST ====================
+        let lastIndicatorPoints = [];
+
+        function formatPrice(v) {
+            if (!isFinite(v) || v === 0) return '—';
+            return Math.abs(v) >= 100 ? v.toFixed(3) : v.toFixed(5);
+        }
+
+        function refreshIndicatorMarkets() {
+            const marketSelect = document.getElementById('indicatorMarket');
+            const durationSelect = document.getElementById('indicatorDuration');
+            if (!marketSelect || !durationSelect) return;
+
+            const list = (allMarkets[currentMode] && allMarkets[currentMode].length)
+                ? allMarkets[currentMode]
+                : allMarkets.both;
+            const prevMarket = marketSelect.value;
+
+            marketSelect.innerHTML = '';
+            list.forEach(m => {
+                const opt = document.createElement('option');
+                opt.value = m.market;
+                opt.textContent = m.tick_count ? `${m.market} (${m.tick_count} ticks)` : m.market;
+                marketSelect.appendChild(opt);
+            });
+
+            if (prevMarket && list.some(m => m.market === prevMarket)) {
+                marketSelect.value = prevMarket;
+            }
+            refreshIndicatorDurations();
+            loadIndicatorPanel();
+        }
+
+        function refreshIndicatorDurations() {
+            const marketSelect = document.getElementById('indicatorMarket');
+            const durationSelect = document.getElementById('indicatorDuration');
+            if (!marketSelect || !durationSelect) return;
+
+            const type = getMarketType(marketSelect.value || '');
+            const durations = type === 'forex'
+                ? [900, 1800, 3600]
+                : [30, 60, 120, 180, 300, 600, 900];
+            const prev = durationSelect.value;
+
+            durationSelect.innerHTML = '';
+            durations.forEach(d => {
+                const opt = document.createElement('option');
+                opt.value = d;
+                opt.textContent = d < 60 ? `${d} segundos`
+                    : d < 3600 ? `${d / 60} minutos`
+                    : `${d / 3600} hora`;
+                durationSelect.appendChild(opt);
+            });
+
+            if (durations.map(String).includes(prev)) {
+                durationSelect.value = prev;
+            }
+        }
+
+        function onIndicatorMarketChange() {
+            refreshIndicatorDurations();
+            loadIndicatorPanel();
+        }
+
+        function indicatorSelection() {
+            const marketEl = document.getElementById('indicatorMarket');
+            const durationEl = document.getElementById('indicatorDuration');
+            return {
+                market: marketEl ? marketEl.value : '',
+                duration: durationEl ? parseInt(durationEl.value, 10) : 0
+            };
+        }
+
+        async function loadIndicatorHistory() {
+            const { market, duration } = indicatorSelection();
+            if (!market || !duration) return;
+
+            try {
+                const res = await fetch(`/api/indicators/${encodeURIComponent(market)}/${duration}?limit=120`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                const points = data.points || [];
+                renderIndicatorChart(points);
+                renderIndicatorTable(points, data);
+            } catch (error) {
+                console.error('Error loading indicator history:', error);
+                const wrap = document.getElementById('indicatorTableWrap');
+                if (wrap) {
+                    wrap.innerHTML = `<div class="indicator-empty">No se pudieron cargar los indicadores (${error.message})</div>`;
+                }
+            }
+        }
+
+        async function loadBacktest() {
+            const { market, duration } = indicatorSelection();
+            if (!market || !duration) return;
+
+            try {
+                const res = await fetch(`/api/backtest/${encodeURIComponent(market)}/${duration}?limit=20`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                renderBacktest(await res.json());
+            } catch (error) {
+                console.error('Error loading backtest:', error);
+                const el = document.getElementById('backtestSummary');
+                if (el) el.innerHTML = `Backtest no disponible (${error.message})`;
+            }
+        }
+
+        function loadIndicatorPanel() {
+            loadIndicatorHistory();
+            loadBacktest();
+        }
+
+        function renderIndicatorChart(points) {
+            lastIndicatorPoints = points || [];
+
+            const canvas = document.getElementById('indicatorChart');
+            if (!canvas) return;
+
+            const wrap = canvas.parentElement;
+            const cssWidth = Math.max((wrap ? wrap.clientWidth : 800) - 16, 240);
+            const cssHeight = 220;
+            const dpr = window.devicePixelRatio || 1;
+
+            canvas.width = Math.round(cssWidth * dpr);
+            canvas.height = Math.round(cssHeight * dpr);
+            canvas.style.height = `${cssHeight}px`;
+
+            const ctx = canvas.getContext('2d');
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+            if (!lastIndicatorPoints || lastIndicatorPoints.length < 2) {
+                ctx.fillStyle = '#94a3b8';
+                ctx.font = '14px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('Esperando velas suficientes…', cssWidth / 2, cssHeight / 2);
+                return;
+            }
+
+            const padL = 10, padR = 10, padT = 14, padB = 20;
+            const w = cssWidth - padL - padR;
+            const h = cssHeight - padT - padB;
+
+            const values = [];
+            lastIndicatorPoints.forEach(p => {
+                if (isFinite(p.close) && p.close > 0) values.push(p.close);
+                if (p.indicators && isFinite(p.indicators.ema_9) && p.indicators.ema_9 > 0) values.push(p.indicators.ema_9);
+                if (p.indicators && isFinite(p.indicators.ema_21) && p.indicators.ema_21 > 0) values.push(p.indicators.ema_21);
+            });
+            if (values.length === 0) return;
+
+            let min = Math.min(...values);
+            let max = Math.max(...values);
+            if (max === min) max = min + 0.0001;
+            const margin = (max - min) * 0.08;
+            min -= margin;
+            max += margin;
+
+            const x = i => padL + (lastIndicatorPoints.length === 1 ? 0 : (i / (lastIndicatorPoints.length - 1)) * w);
+            const y = v => padT + (1 - (v - min) / (max - min)) * h;
+
+            // Grid
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.lineWidth = 1;
+            for (let g = 0; g <= 3; g++) {
+                const gy = padT + (h / 3) * g;
+                ctx.beginPath();
+                ctx.moveTo(padL, gy);
+                ctx.lineTo(padL + w, gy);
+                ctx.stroke();
+            }
+
+            const drawSeries = (getValue, color, lineWidth) => {
+                ctx.beginPath();
+                ctx.strokeStyle = color;
+                ctx.lineWidth = lineWidth;
+                ctx.lineJoin = 'round';
+                let started = false;
+                lastIndicatorPoints.forEach((p, i) => {
+                    const v = getValue(p);
+                    if (!isFinite(v) || v <= 0) {
+                        started = false;
+                        return;
+                    }
+                    const px = x(i);
+                    const py = y(v);
+                    if (!started) {
+                        ctx.moveTo(px, py);
+                        started = true;
+                    } else {
+                        ctx.lineTo(px, py);
+                    }
+                });
+                ctx.stroke();
+            };
+
+            drawSeries(p => p.close, '#1e293b', 2);
+            drawSeries(p => p.indicators ? p.indicators.ema_9 : NaN, '#2563eb', 1.2);
+            drawSeries(p => p.indicators ? p.indicators.ema_21 : NaN, '#f59e0b', 1.2);
+
+            // Price scale labels
+            ctx.fillStyle = '#64748b';
+            ctx.font = '10px sans-serif';
+            ctx.textAlign = 'left';
+            ctx.fillText(formatPrice(max), padL + 2, padT + 9);
+            ctx.fillText(formatPrice(min), padL + 2, padT + h - 2);
+
+            // Legend
+            ctx.textAlign = 'right';
+            ctx.fillStyle = '#1e293b';
+            ctx.fillText('Cierre', padL + w, padT + 9);
+            ctx.fillStyle = '#2563eb';
+            ctx.fillText('EMA9', padL + w - 46, padT + 9);
+            ctx.fillStyle = '#f59e0b';
+            ctx.fillText('EMA21', padL + w - 92, padT + 9);
+        }
+
+        function renderIndicatorTable(points, meta) {
+            const wrap = document.getElementById('indicatorTableWrap');
+            if (!wrap) return;
+
+            if (!points || points.length === 0) {
+                wrap.innerHTML = `<div class="indicator-empty">Sin velas todavía. El mercado necesita acumular historial para esta duración${
+                    meta ? ` (velas: ${meta.candles}, periodo: ${meta.candle_period_seconds}s)` : ''
+                }.</div>`;
+                return;
+            }
+
+            const rows = points.slice().reverse().slice(0, 40);
+            const body = rows.map(p => {
+                const ind = p.indicators || {};
+                const momentum = (ind.momentum || 0) * 100;
+                const volatility = (ind.volatility || 0) * 100;
+                const momClass = momentum >= 0 ? 'bt-good' : 'bt-bad';
+                return `<tr>
+                    <td>${new Date(p.time).toLocaleTimeString()}</td>
+                    <td>${formatPrice(p.close)}</td>
+                    <td>${(ind.rsi || 0).toFixed(1)}</td>
+                    <td>${formatPrice(ind.ema_9)}</td>
+                    <td>${formatPrice(ind.ema_21)}</td>
+                    <td>${formatPrice(ind.ema_50)}</td>
+                    <td class="${momClass}">${momentum >= 0 ? '+' : ''}${momentum.toFixed(3)}%</td>
+                    <td>${volatility.toFixed(3)}%</td>
+                    <td>${(ind.trend_strength || 0).toFixed(2)}</td>
+                    <td>${(ind.bb_position || 0).toFixed(2)}</td>
+                </tr>`;
+            }).join('');
+
+            wrap.innerHTML = `
+                <table class="indicator-table">
+                    <thead>
+                        <tr>
+                            <th>Hora</th>
+                            <th>Cierre</th>
+                            <th>RSI</th>
+                            <th>EMA9</th>
+                            <th>EMA21</th>
+                            <th>EMA50</th>
+                            <th>Momentum</th>
+                            <th>Volat.</th>
+                            <th>Tend.</th>
+                            <th>BB</th>
+                        </tr>
+                    </thead>
+                    <tbody>${body}</tbody>
+                </table>
+            `;
+        }
+
+        function renderBacktest(bt) {
+            const el = document.getElementById('backtestSummary');
+            if (!el) return;
+
+            if (!bt) {
+                el.textContent = 'Backtest no disponible';
+                return;
+            }
+
+            const winRateClass = bt.total_trades > 0
+                ? (bt.win_rate >= bt.break_even_win_rate ? 'bt-good' : 'bt-bad')
+                : '';
+            const plClass = bt.total_profit_loss >= 0 ? 'bt-good' : 'bt-bad';
+            const payoutLabel = bt.payout_source === 'deriv_proposal'
+                ? 'real (Deriv)' : 'asumido (config)';
+
+            const buckets = (bt.confidence_buckets || [])
+                .filter(b => b.trades > 0)
+                .map(b => `${b.range}: ${b.trades} trades, ${b.win_rate.toFixed(1)}% win`)
+                .join(' · ');
+
+            const ci = (bt.total_trades > 0 && bt.win_rate_ci_low !== undefined)
+                ? ` · IC 95%: [${bt.win_rate_ci_low.toFixed(1)}%, ${bt.win_rate_ci_high.toFixed(1)}%]`
+                : '';
+
+            const baseline = (bt.baseline_points > 0)
+                ? `Línea base (mismas velas): siempre-UP ${bt.baseline_always_up_win_rate.toFixed(1)}% · siempre-DOWN ${bt.baseline_always_down_win_rate.toFixed(1)}% (${bt.baseline_points} velas)`
+                : '';
+
+            const walkforward = (bt.walkforward && bt.walkforward.length)
+                ? '<div>Walk-forward: ' + bt.walkforward.map(f =>
+                    `#${f.Fold}: ${f.trades} trades, ${f.win_rate.toFixed(1)}%, P/L ${f.profit_loss >= 0 ? '+' : ''}${f.profit_loss.toFixed(2)}`).join(' · ') + '</div>'
+                : '';
+
+            el.innerHTML = `
+                <div>
+                    <strong>📊 Backtest histórico</strong> · ${bt.market} · ${bt.duration}s ·
+                    velas de ${bt.candle_period_seconds}s · ${bt.candles} velas · ${bt.ticks_used} ticks
+                </div>
+                <div>
+                    Señales evaluadas: <strong>${bt.evaluated_points}</strong> ·
+                    Trades: <strong>${bt.total_trades}</strong>
+                    (${bt.wins} ganados / ${bt.losses} perdidos) ·
+                    Win rate: <span class="${winRateClass}">${bt.total_trades > 0 ? bt.win_rate.toFixed(1) + '%' : '—'}</span>${ci} ·
+                    Break-even: <strong>${bt.break_even_win_rate.toFixed(1)}%</strong>
+                </div>
+                <div>
+                    P/L: <span class="${plClass}">${bt.total_profit_loss >= 0 ? '+' : ''}${bt.total_profit_loss.toFixed(2)}</span> ·
+                    ROI sobre stake: <span class="${plClass}">${bt.return_on_stake_pct >= 0 ? '+' : ''}${bt.return_on_stake_pct.toFixed(1)}%</span> ·
+                    Max DD: ${bt.max_drawdown.toFixed(2)} ·
+                    Profit factor: ${bt.profit_factor > 0 ? bt.profit_factor.toFixed(2) : '—'} ·
+                    Stake: ${bt.stake} · Payout: ${(bt.payout_rate * 100).toFixed(0)}% (${payoutLabel})
+                </div>
+                <div>
+                    Spread real: ${bt.spread_data_available ? '✅ sí' : '⚠️ no (se usó precio medio)'} ·
+                    Trades con bid/ask: ${bt.spread_cost_trades} ·
+                    Solapamientos omitidos: ${bt.skipped_overlap} · Sin cerrar: ${bt.skipped_unfinished}
+                </div>
+                ${baseline ? `<div>${baseline}</div>` : ''}
+                ${walkforward}
+                ${buckets ? `<div>Confianza: ${buckets}</div>` : ''}
+                ${bt.note ? `<div style="margin-top:6px;color:#b45309;">⚠️ ${bt.note}</div>` : ''}
+            `;
+        }
+
+        // Feed freshness banner (lag / stale markets / persistence)
+        async function updateFeedStatus() {
+            try {
+                const res = await fetch('/api/health');
+                const h = await res.json();
+                const el = document.getElementById('feedStatus');
+                if (!el) return;
+                const lag = h.feed_lag_seconds !== undefined ? h.feed_lag_seconds : '?';
+                const stale = h.stale_markets || 0;
+                const persist = h.persistence ? 'activa' : 'inactiva';
+                el.textContent = `📡 Feed: lag máx ${lag}s · mercados stale: ${stale} · persistencia: ${persist}`;
+            } catch (e) {
+                const el = document.getElementById('feedStatus');
+                if (el) el.textContent = '📡 Feed: sin conexión con la API';
+            }
+        }
+
+        // Initialize: wait for markets before populating the indicator selects
+        (async function init() {
+            await selectMode('forex');
+            updateFeedStatus();
+            window.addEventListener('resize', () => renderIndicatorChart(lastIndicatorPoints));
+        })();
+
         // ✅ OPTIMIZED: Smart refresh intervals
         setInterval(loadAllMarketsAnalysis, 45000); // 45 seconds for market analysis
         setInterval(loadBestMarkets, 20000); // 20 seconds for opportunities
+        setInterval(loadIndicatorHistory, 30000); // 30 seconds for indicator history
+        setInterval(loadBacktest, 120000); // 2 minutes for the historical backtest
+        setInterval(updateFeedStatus, 30000); // 30 seconds for feed freshness
     </script>
 </body>
 </html>

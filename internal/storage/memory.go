@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"math"
 	"otc-predictor/pkg/types"
 	"sync"
 	"time"
@@ -15,10 +16,19 @@ type MemoryStorage struct {
 	stats       map[string]*types.Stats
 	mu          sync.RWMutex
 	maxTicks    int
+
+	// feedSkew is an EMA estimate of (local receive time - exchange event
+	// time) in seconds. Feeds may run behind (or ahead of) the local clock;
+	// all freshness calculations subtract this skew so "stale" alerts compare
+	// like with like.
+	feedSkew float64
 }
 
 // NewMemoryStorage creates a new memory storage
 func NewMemoryStorage(maxTicks int) *MemoryStorage {
+	if maxTicks <= 0 {
+		maxTicks = 50000
+	}
 	return &MemoryStorage{
 		markets:     make(map[string]*types.MarketData),
 		predictions: make(map[string][]types.Prediction),
@@ -42,16 +52,20 @@ func (s *MemoryStorage) AddTick(market string, tick types.Tick) {
 		}
 	}
 
-	s.markets[market].Ticks = append(s.markets[market].Ticks, tick)
-	s.markets[market].LastUpdate = tick.Timestamp
+	md := s.markets[market]
+	md.Ticks = append(md.Ticks, tick)
+	md.LastUpdate = tick.Timestamp
 
-	// Keep only last N ticks
-	if len(s.markets[market].Ticks) > s.maxTicks {
-		s.markets[market].Ticks = s.markets[market].Ticks[len(s.markets[market].Ticks)-s.maxTicks:]
+	// Keep only the last N ticks. Copy in place to avoid holding a growing
+	// backing array (which used to leak memory) and to keep trimming O(N).
+	if len(md.Ticks) > s.maxTicks {
+		n := len(md.Ticks) - s.maxTicks
+		copy(md.Ticks, md.Ticks[n:])
+		md.Ticks = md.Ticks[:s.maxTicks]
 	}
 }
 
-// GetTicks returns last N ticks for a market
+// GetTicks returns a safe copy of the last N ticks for a market
 func (s *MemoryStorage) GetTicks(market string, n int) []types.Tick {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -63,19 +77,23 @@ func (s *MemoryStorage) GetTicks(market string, n int) []types.Tick {
 
 	ticks := marketData.Ticks
 	if len(ticks) > n {
-		return ticks[len(ticks)-n:]
+		ticks = ticks[len(ticks)-n:]
 	}
-
-	return ticks
+	out := make([]types.Tick, len(ticks))
+	copy(out, ticks)
+	return out
 }
 
-// GetAllTicks returns all ticks for a market
+// GetAllTicks returns a safe snapshot copy of all ticks for a market.
+// A copy is required because ticks keep being appended/trimmed concurrently.
 func (s *MemoryStorage) GetAllTicks(market string) []types.Tick {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if marketData, exists := s.markets[market]; exists {
-		return marketData.Ticks
+		out := make([]types.Tick, len(marketData.Ticks))
+		copy(out, marketData.Ticks)
+		return out
 	}
 
 	return []types.Tick{}
@@ -91,6 +109,104 @@ func (s *MemoryStorage) GetLatestPrice(market string) float64 {
 	}
 
 	return 0
+}
+
+// GetLatestEpoch returns the epoch of the most recent tick (0 if none).
+func (s *MemoryStorage) GetLatestEpoch(market string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if marketData, exists := s.markets[market]; exists && len(marketData.Ticks) > 0 {
+		return marketData.Ticks[len(marketData.Ticks)-1].Epoch
+	}
+
+	return 0
+}
+
+// FindFirstTickAtOrAfter returns the first tick whose epoch is >= the given
+// epoch. Ticks are appended in arrival order (epoch is monotonic in practice);
+// the scan walks backwards from the end, so it is O(gap) rather than O(n).
+// Returns (tick, false) when no tick satisfies the condition.
+func (s *MemoryStorage) FindFirstTickAtOrAfter(market string, epoch int64) (types.Tick, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	marketData, exists := s.markets[market]
+	if !exists || len(marketData.Ticks) == 0 {
+		return types.Tick{}, false
+	}
+
+	ticks := marketData.Ticks
+	// Walk backwards while epoch is still >= target; stop at the first older one.
+	for i := len(ticks) - 1; i >= 0; i-- {
+		if ticks[i].Epoch < epoch {
+			if i+1 < len(ticks) {
+				return ticks[i+1], true
+			}
+			// Every tick is older than the target.
+			return types.Tick{}, false
+		}
+	}
+	return ticks[0], true
+}
+
+// RecordFeedReceipt updates the feed clock-skew estimate from a received tick.
+// Samples outside ±1h are ignored as garbage.
+func (s *MemoryStorage) RecordFeedReceipt(receivedAt, epoch int64) {
+	if receivedAt <= 0 || epoch <= 0 {
+		return
+	}
+	sample := float64(receivedAt - epoch)
+	if sample < -3600 || sample > 3600 {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.feedSkew == 0 {
+		s.feedSkew = sample
+	} else {
+		s.feedSkew = 0.95*s.feedSkew + 0.05*sample
+	}
+}
+
+// GetFeedSkew returns the estimated feed clock skew in seconds
+// (local time - exchange event time).
+func (s *MemoryStorage) GetFeedSkew() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return int64(math.Round(s.feedSkew))
+}
+
+// FeedNow returns the current time expressed in exchange event time
+// (local now corrected by the feed skew).
+func (s *MemoryStorage) FeedNow() int64 {
+	return time.Now().Unix() - s.GetFeedSkew()
+}
+
+// LoadMarketTicks replaces the tick history of a market (used to warm up from
+// SQLite at startup). The slice is copied and trimmed to maxTicks.
+func (s *MemoryStorage) LoadMarketTicks(market string, ticks []types.Tick) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(ticks) == 0 {
+		return
+	}
+	if len(ticks) > s.maxTicks {
+		ticks = ticks[len(ticks)-s.maxTicks:]
+	}
+
+	cp := make([]types.Tick, len(ticks))
+	copy(cp, ticks)
+
+	if s.markets[market] == nil {
+		s.markets[market] = &types.MarketData{Market: market}
+	}
+	s.markets[market].Ticks = cp
+	s.markets[market].LastUpdate = cp[len(cp)-1].Timestamp
+	s.markets[market].IsActive = true
 }
 
 // StorePrediction stores a prediction
@@ -126,21 +242,42 @@ func (s *MemoryStorage) RemovePendingPrediction(id string) {
 	delete(s.pending, id)
 }
 
+// maxInMemoryResults caps how many trade results are kept per market in RAM.
+// The durable copy lives in SQLite; this only bounds the hot in-memory copy.
+const maxInMemoryResults = 5000
+
 // StoreResult stores a trade result
 func (s *MemoryStorage) StoreResult(result types.TradeResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.results[result.Market] = append(s.results[result.Market], result)
+	results := append(s.results[result.Market], result)
+	if len(results) > maxInMemoryResults {
+		results = results[len(results)-maxInMemoryResults:]
+	}
+	s.results[result.Market] = results
 }
 
-// GetResults returns all results for a market
+// LoadResults replaces the in-memory results of a market (startup rebuild).
+func (s *MemoryStorage) LoadResults(market string, results []types.TradeResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(results) > maxInMemoryResults {
+		results = results[len(results)-maxInMemoryResults:]
+	}
+	s.results[market] = append([]types.TradeResult{}, results...)
+}
+
+// GetResults returns a safe copy of all results for a market
 func (s *MemoryStorage) GetResults(market string) []types.TradeResult {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if results, exists := s.results[market]; exists {
-		return results
+		out := make([]types.TradeResult, len(results))
+		copy(out, results)
+		return out
 	}
 
 	return []types.TradeResult{}

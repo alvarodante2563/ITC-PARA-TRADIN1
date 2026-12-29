@@ -6,67 +6,66 @@ import (
 	"otc-predictor/pkg/types"
 )
 
-// CalculateRSI calculates Relative Strength Index
-// ✅ RELAXED: Works with minimal data
+// CalculateRSI calculates the Relative Strength Index using Wilder's smoothing.
+// It needs at least period+1 closes; with less data it returns 50 (neutral)
+// instead of manufacturing an extreme value.
 func CalculateRSI(ticks []types.Tick, period int) float64 {
-	// ✅ RELAXED: Accept less data (was period+1, now period/2)
-	if len(ticks) < period/2 {
-		return 50.0 // Neutral
+	if period < 1 {
+		period = 14
 	}
-
-	// Use available data if we don't have full period
-	actualPeriod := period
-	if len(ticks)-1 < period {
-		actualPeriod = len(ticks) - 1
-	}
-	if actualPeriod < 5 {
-		actualPeriod = 5 // Minimum useful RSI
+	if len(ticks) < period+1 {
+		return 50.0
 	}
 
 	gains := 0.0
 	losses := 0.0
-
-	// Calculate initial average gain/loss
-	startIdx := len(ticks) - actualPeriod
-	if startIdx < 1 {
-		startIdx = 1
-	}
-
-	for i := startIdx; i < len(ticks); i++ {
+	for i := 1; i <= period; i++ {
 		change := ticks[i].Price - ticks[i-1].Price
 		if change > 0 {
 			gains += change
 		} else {
-			losses += math.Abs(change)
+			losses += -change
 		}
 	}
 
-	avgGain := gains / float64(actualPeriod)
-	avgLoss := losses / float64(actualPeriod)
+	avgGain := gains / float64(period)
+	avgLoss := losses / float64(period)
+
+	for i := period + 1; i < len(ticks); i++ {
+		change := ticks[i].Price - ticks[i-1].Price
+		gain, loss := 0.0, 0.0
+		if change > 0 {
+			gain = change
+		} else {
+			loss = -change
+		}
+		avgGain = (avgGain*float64(period-1) + gain) / float64(period)
+		avgLoss = (avgLoss*float64(period-1) + loss) / float64(period)
+	}
 
 	if avgLoss == 0 {
-		if avgGain > 0 {
-			return 100.0
+		if avgGain == 0 {
+			return 50.0
 		}
-		return 50.0
+		return 100.0
 	}
 
 	rs := avgGain / avgLoss
-	rsi := 100 - (100 / (1 + rs))
-
-	return rsi
+	return 100.0 - 100.0/(1.0+rs)
 }
 
-// CalculateEMA calculates Exponential Moving Average
-// ✅ RELAXED: Works with partial data
+// CalculateEMA calculates the Exponential Moving Average over the whole series,
+// seeded with the SMA of the first `period` values. With fewer than `period`
+// points it returns the SMA of the available points.
 func CalculateEMA(ticks []types.Tick, period int) float64 {
 	if len(ticks) == 0 {
 		return 0
 	}
+	if period < 1 {
+		period = 1
+	}
 
-	// ✅ RELAXED: Use what we have (was required full period)
-	if len(ticks) < period/3 {
-		// Not enough data, return simple average
+	if len(ticks) < period {
 		sum := 0.0
 		for _, tick := range ticks {
 			sum += tick.Price
@@ -74,23 +73,14 @@ func CalculateEMA(ticks []types.Tick, period int) float64 {
 		return sum / float64(len(ticks))
 	}
 
-	actualPeriod := period
-	if len(ticks) < period {
-		actualPeriod = len(ticks)
-	}
-
-	multiplier := 2.0 / float64(actualPeriod+1)
-
-	// Start with SMA
 	sum := 0.0
-	startIdx := len(ticks) - actualPeriod
-	for i := startIdx; i < len(ticks); i++ {
+	for i := 0; i < period; i++ {
 		sum += ticks[i].Price
 	}
-	ema := sum / float64(actualPeriod)
+	ema := sum / float64(period)
+	multiplier := 2.0 / float64(period+1)
 
-	// Calculate EMA
-	for i := startIdx + 1; i < len(ticks); i++ {
+	for i := period; i < len(ticks); i++ {
 		ema = (ticks[i].Price-ema)*multiplier + ema
 	}
 
@@ -181,86 +171,135 @@ func CalculateBBPosition(price float64, bb BollingerBands) float64 {
 	return position
 }
 
-// CalculateVolatility calculates price volatility (standard deviation)
+// CalculateVolatility returns the relative standard deviation of the last
+// `period` closes (stdDev / mean). Being dimensionless it can be compared
+// across markets with very different price scales (EURUSD vs USDJPY etc.).
 func CalculateVolatility(ticks []types.Tick, period int) float64 {
 	if len(ticks) < 2 {
 		return 0
+	}
+	if period < 2 {
+		period = 2
 	}
 
 	actualPeriod := period
 	if len(ticks) < period {
 		actualPeriod = len(ticks)
 	}
+	start := len(ticks) - actualPeriod
 
-	// Calculate mean
 	mean := 0.0
-	for i := len(ticks) - actualPeriod; i < len(ticks); i++ {
+	for i := start; i < len(ticks); i++ {
 		mean += ticks[i].Price
 	}
 	mean /= float64(actualPeriod)
+	if mean == 0 {
+		return 0
+	}
 
-	// Calculate variance
 	variance := 0.0
-	for i := len(ticks) - actualPeriod; i < len(ticks); i++ {
+	for i := start; i < len(ticks); i++ {
 		diff := ticks[i].Price - mean
 		variance += diff * diff
 	}
 	variance /= float64(actualPeriod)
 
-	return math.Sqrt(variance)
+	return math.Sqrt(variance) / math.Abs(mean)
 }
 
-// CalculateMomentum calculates price momentum
-// ✅ RELAXED: Works with less data
+// CalculateMomentum returns the fractional price change over the last `period`
+// intervals (0.005 = +0.5%). Strategy thresholds are expressed as fractions too.
 func CalculateMomentum(ticks []types.Tick, period int) float64 {
 	if len(ticks) < 2 {
 		return 0
 	}
-
-	// ✅ RELAXED: Use available data
-	actualPeriod := period
-	if len(ticks)-1 < period {
-		actualPeriod = len(ticks) - 1
+	if period < 1 {
+		period = 1
 	}
-	if actualPeriod < 1 {
-		actualPeriod = 1
+
+	actualPeriod := period
+	if len(ticks)-1 < actualPeriod {
+		actualPeriod = len(ticks) - 1
 	}
 
 	currentPrice := ticks[len(ticks)-1].Price
-	pastPrice := ticks[len(ticks)-actualPeriod-1].Price
+	pastPrice := ticks[len(ticks)-1-actualPeriod].Price
 
 	if pastPrice == 0 {
 		return 0
 	}
 
-	return ((currentPrice - pastPrice) / pastPrice) * 100
+	return (currentPrice - pastPrice) / pastPrice
 }
 
-// CalculateTrendStrength calculates trend strength using ADX concept
-// ✅ RELAXED: Works with partial EMA data
-func CalculateTrendStrength(ticks []types.Tick, emaFast, emaSlow, emaTrend int) float64 {
-	if len(ticks) < 5 {
+// CalculateTrendStrength returns a normalized ADX (Average Directional Index)
+// on close-to-close changes using Wilder smoothing. Result is 0..1
+// (e.g. 0.25 = ADX 25). The ema parameters are kept for API compatibility.
+func CalculateTrendStrength(ticks []types.Tick, _ int, _ int, _ int) float64 {
+	const period = 14
+	n := len(ticks)
+	if n < period+2 {
 		return 0
 	}
 
-	emaF := CalculateEMA(ticks, emaFast)
-	emaS := CalculateEMA(ticks, emaSlow)
-	emaT := CalculateEMA(ticks, emaTrend)
-
-	if emaF == 0 || emaS == 0 || emaT == 0 {
-		return 0
+	tr, plusDM, minusDM := 0.0, 0.0, 0.0
+	for i := 1; i <= period; i++ {
+		change := ticks[i].Price - ticks[i-1].Price
+		tr += math.Abs(change)
+		if change > 0 {
+			plusDM += change
+		} else {
+			minusDM += -change
+		}
 	}
 
-	currentPrice := ticks[len(ticks)-1].Price
-
-	// All EMAs aligned = strong trend
-	if (emaF > emaS && emaS > emaT) || (emaF < emaS && emaS < emaT) {
-		// Calculate strength based on separation
-		separation := math.Abs(emaF-emaT) / currentPrice
-		return math.Min(separation*100, 1.0)
+	calcDX := func() float64 {
+		if tr == 0 {
+			return 0
+		}
+		plusDI := 100 * plusDM / tr
+		minusDI := 100 * minusDM / tr
+		sum := plusDI + minusDI
+		if sum == 0 {
+			return 0
+		}
+		return 100 * math.Abs(plusDI-minusDI) / sum
 	}
 
-	return 0.3 // Weak or no trend
+	dxValues := []float64{calcDX()}
+	for i := period + 1; i < n; i++ {
+		change := ticks[i].Price - ticks[i-1].Price
+		tr = tr - tr/float64(period) + math.Abs(change)
+		if change > 0 {
+			plusDM = plusDM - plusDM/float64(period) + change
+			minusDM = minusDM - minusDM/float64(period)
+		} else {
+			plusDM = plusDM - plusDM/float64(period)
+			minusDM = minusDM - minusDM/float64(period) + (-change)
+		}
+		dxValues = append(dxValues, calcDX())
+	}
+
+	k := period
+	if len(dxValues) < k {
+		k = len(dxValues)
+	}
+	sumDX := 0.0
+	for i := 0; i < k; i++ {
+		sumDX += dxValues[i]
+	}
+	adx := sumDX / float64(k)
+	for i := k; i < len(dxValues); i++ {
+		adx = (adx*float64(period-1) + dxValues[i]) / float64(period)
+	}
+
+	if adx > 100 {
+		adx = 100
+	}
+	if adx < 0 {
+		adx = 0
+	}
+	return adx / 100.0
 }
 
 // CalculateAllIndicators calculates all indicators with custom config
@@ -306,7 +345,7 @@ func CalculateAllIndicatorsWithTimeframe(ticks []types.Tick, tfConfig candles.Ti
 		BBLower:       bb.Lower,
 		BBPosition:    CalculateBBPosition(currentPrice, bb),
 		Volatility:    CalculateVolatility(ticks, 20),
-		Momentum:      CalculateMomentum(ticks, tfConfig.RSIPeriod),
+		Momentum:      CalculateMomentum(ticks, 10),
 		TrendStrength: CalculateTrendStrength(ticks, tfConfig.EMAFast, tfConfig.EMASlow, tfConfig.EMATrend),
 	}
 }

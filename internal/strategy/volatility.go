@@ -138,8 +138,8 @@ func (s *VolatilityStrategy) momentumSignal(inds types.Indicators) types.Strateg
 
 		confidence := 0.64 // Was 0.68
 
-		// Strong trend confirmation
-		if inds.TrendStrength > 0.70 { // Was 0.75
+		// Strong trend confirmation (TrendStrength is ADX/100; >0.25 = ADX >25)
+		if inds.TrendStrength > 0.25 {
 			confidence = 0.69 // Was 0.73
 		}
 
@@ -161,8 +161,8 @@ func (s *VolatilityStrategy) momentumSignal(inds types.Indicators) types.Strateg
 
 		confidence := 0.64 // Was 0.68
 
-		// Strong trend confirmation
-		if inds.TrendStrength > 0.70 { // Was 0.75
+		// Strong trend confirmation (TrendStrength is ADX/100; >0.25 = ADX >25)
+		if inds.TrendStrength > 0.25 {
 			confidence = 0.69 // Was 0.73
 		}
 

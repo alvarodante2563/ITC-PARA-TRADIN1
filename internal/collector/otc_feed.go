@@ -7,11 +7,19 @@ import (
 	"sync"
 	"time"
 
+	"otc-predictor/internal/persistence"
 	"otc-predictor/internal/storage"
+	"otc-predictor/internal/symbols"
 	"otc-predictor/pkg/types"
 
 	"github.com/gorilla/websocket"
 )
+
+// TickConsumer is notified for every tick received, after it has been stored
+// in memory. The tracker implements it to resolve trades event-driven.
+type TickConsumer interface {
+	OnTick(tick types.Tick)
+}
 
 // OTCCollector collects price data from Deriv WebSocket API
 type OTCCollector struct {
@@ -25,6 +33,8 @@ type OTCCollector struct {
 	subMu         sync.RWMutex
 	stopChan      chan bool
 	marketBatches [][]string
+	db            *persistence.DB // optional; nil disables persistence
+	consumer      TickConsumer    // optional; nil disables event notification
 }
 
 // DerivMessage represents Deriv API message
@@ -169,7 +179,7 @@ func (c *OTCCollector) subscribe(connKey, market string) error {
 	}
 
 	// Convert market name to Deriv symbol format
-	symbol := c.marketToSymbol(market)
+	symbol := symbols.ToSymbol(market)
 
 	subscribeMsg := map[string]interface{}{
 		"ticks":     symbol,
@@ -238,22 +248,44 @@ func (c *OTCCollector) handleMessage(msg DerivMessage) {
 	}
 }
 
+// SetPersistence attaches the SQLite writer (optional).
+func (c *OTCCollector) SetPersistence(db *persistence.DB) { c.db = db }
+
+// SetTickConsumer attaches the event-driven tick consumer (optional).
+func (c *OTCCollector) SetTickConsumer(consumer TickConsumer) { c.consumer = consumer }
+
 // processTick processes a price tick
 func (c *OTCCollector) processTick(derivTick *DerivTick) {
 	// Convert Deriv symbol back to our market name
-	market := c.symbolToMarket(derivTick.Symbol)
+	market := symbols.ToMarket(derivTick.Symbol)
 
 	// Use mid price (average of bid and ask)
 	price := (derivTick.Bid + derivTick.Ask) / 2
 
 	tick := types.Tick{
-		Market:    market,
-		Price:     price,
-		Timestamp: time.Unix(derivTick.Epoch, 0),
-		Epoch:     derivTick.Epoch,
+		Market:     market,
+		Price:      price,
+		Bid:        derivTick.Bid,
+		Ask:        derivTick.Ask,
+		Timestamp:  time.Unix(derivTick.Epoch, 0).UTC(),
+		Epoch:      derivTick.Epoch,
+		ReceivedAt: time.Now().Unix(),
 	}
 
 	c.storage.AddTick(market, tick)
+
+	// Track feed clock skew (local receive time vs exchange event time)
+	c.storage.RecordFeedReceipt(tick.ReceivedAt, tick.Epoch)
+
+	// Persist asynchronously (batched writer, INSERT OR IGNORE dedupes replays)
+	if c.db != nil {
+		c.db.QueueTick(tick)
+	}
+
+	// Notify event-driven consumers (trade resolution) AFTER storing
+	if c.consumer != nil {
+		c.consumer.OnTick(tick)
+	}
 
 	// Log periodically (every 100th tick)
 	count := c.storage.GetTickCount(market)
@@ -286,134 +318,6 @@ func (c *OTCCollector) keepAlive(connKey string) {
 			}
 		}
 	}
-}
-
-// marketToSymbol converts our market name to Deriv symbol
-// ✅ UPDATED: Added ALL 39 markets
-func (c *OTCCollector) marketToSymbol(market string) string {
-	symbolMap := map[string]string{
-		// Synthetic indices (11)
-		"volatility_10_1s":  "R_10",
-		"volatility_25_1s":  "R_25",
-		"volatility_50_1s":  "R_50",
-		"volatility_75_1s":  "R_75",
-		"volatility_100_1s": "R_100",
-		"crash_300_1s":      "CRASH300",
-		"crash_500_1s":      "CRASH500",
-		"crash_1000_1s":     "CRASH1000",
-		"boom_300_1s":       "BOOM300",
-		"boom_500_1s":       "BOOM500",
-		"boom_1000_1s":      "BOOM1000",
-
-		// Forex pairs (28) - USD Majors
-		"frxEURUSD": "frxEURUSD",
-		"frxGBPUSD": "frxGBPUSD",
-		"frxUSDJPY": "frxUSDJPY",
-		"frxUSDCHF": "frxUSDCHF",
-		"frxUSDCAD": "frxUSDCAD",
-		"frxAUDUSD": "frxAUDUSD",
-		"frxNZDUSD": "frxNZDUSD",
-		"frxUSDNOK": "frxUSDNOK",
-
-		// EUR Cross Pairs
-		"frxEURGBP": "frxEURGBP",
-		"frxEURJPY": "frxEURJPY",
-		"frxEURCHF": "frxEURCHF",
-		"frxEURCAD": "frxEURCAD",
-		"frxEURAUD": "frxEURAUD",
-		"frxEURNZD": "frxEURNZD",
-		"frxEURNOK": "frxEURNOK",
-
-		// GBP Cross Pairs
-		"frxGBPJPY": "frxGBPJPY",
-		"frxGBPCHF": "frxGBPCHF",
-		"frxGBPCAD": "frxGBPCAD",
-		"frxGBPAUD": "frxGBPAUD",
-		"frxGBPNZD": "frxGBPNZD",
-		"frxGBPNOK": "frxGBPNOK",
-
-		// AUD Cross Pairs
-		"frxAUDJPY": "frxAUDJPY",
-		"frxAUDCAD": "frxAUDCAD",
-		"frxAUDCHF": "frxAUDCHF",
-		"frxAUDNZD": "frxAUDNZD",
-
-		// Other Cross Pairs
-		"frxNZDJPY": "frxNZDJPY",
-		"frxCADJPY": "frxCADJPY",
-		"frxCHFJPY": "frxCHFJPY",
-	}
-
-	if symbol, exists := symbolMap[market]; exists {
-		return symbol
-	}
-
-	// If not found, return as-is
-	return market
-}
-
-// symbolToMarket converts Deriv symbol to our market name
-// ✅ UPDATED: Added ALL 39 markets
-func (c *OTCCollector) symbolToMarket(symbol string) string {
-	marketMap := map[string]string{
-		// Synthetic indices (11)
-		"R_10":      "volatility_10_1s",
-		"R_25":      "volatility_25_1s",
-		"R_50":      "volatility_50_1s",
-		"R_75":      "volatility_75_1s",
-		"R_100":     "volatility_100_1s",
-		"CRASH300":  "crash_300_1s",
-		"CRASH500":  "crash_500_1s",
-		"CRASH1000": "crash_1000_1s",
-		"BOOM300":   "boom_300_1s",
-		"BOOM500":   "boom_500_1s",
-		"BOOM1000":  "boom_1000_1s",
-
-		// Forex pairs (28) - USD Majors
-		"frxEURUSD": "frxEURUSD",
-		"frxGBPUSD": "frxGBPUSD",
-		"frxUSDJPY": "frxUSDJPY",
-		"frxUSDCHF": "frxUSDCHF",
-		"frxUSDCAD": "frxUSDCAD",
-		"frxAUDUSD": "frxAUDUSD",
-		"frxNZDUSD": "frxNZDUSD",
-		"frxUSDNOK": "frxUSDNOK",
-
-		// EUR Cross Pairs
-		"frxEURGBP": "frxEURGBP",
-		"frxEURJPY": "frxEURJPY",
-		"frxEURCHF": "frxEURCHF",
-		"frxEURCAD": "frxEURCAD",
-		"frxEURAUD": "frxEURAUD",
-		"frxEURNZD": "frxEURNZD",
-		"frxEURNOK": "frxEURNOK",
-
-		// GBP Cross Pairs
-		"frxGBPJPY": "frxGBPJPY",
-		"frxGBPCHF": "frxGBPCHF",
-		"frxGBPCAD": "frxGBPCAD",
-		"frxGBPAUD": "frxGBPAUD",
-		"frxGBPNZD": "frxGBPNZD",
-		"frxGBPNOK": "frxGBPNOK",
-
-		// AUD Cross Pairs
-		"frxAUDJPY": "frxAUDJPY",
-		"frxAUDCAD": "frxAUDCAD",
-		"frxAUDCHF": "frxAUDCHF",
-		"frxAUDNZD": "frxAUDNZD",
-
-		// Other Cross Pairs
-		"frxNZDJPY": "frxNZDJPY",
-		"frxCADJPY": "frxCADJPY",
-		"frxCHFJPY": "frxCHFJPY",
-	}
-
-	if market, exists := marketMap[symbol]; exists {
-		return market
-	}
-
-	// If not found, return as-is
-	return symbol
 }
 
 // IsForexSymbol checks if a symbol is forex

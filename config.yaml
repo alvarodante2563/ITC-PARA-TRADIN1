@@ -2,7 +2,7 @@
 # ⚡ Optimized for FASTEST possible signals while maintaining safety
 
 # Default Mode
-mode: "forex"  # Start with forex only for testing
+mode: "both"  # Synthetics + Forex (all markets)
 
 # ============================================
 # FOREX MAJOR PAIRS (Start with liquid pairs)
@@ -43,7 +43,7 @@ synthetic_markets:
 
 # Data source (Deriv.com WebSocket API)
 datasource:
-  api_url: "wss://ws.derivws.com/websockets/v3?app_id=1089"
+  api_url: "wss://api.derivws.com/trading/v1/options/ws/public"
   api_token: ""
   reconnect_delay: 5
   ping_interval: 25
@@ -109,23 +109,39 @@ forex:
   boost_london_ny_overlap: true
 
 # Storage
+# 50,000 ticks per market (~13 h at 1 tick/s) so forex and long durations
+# have enough history for their candles (e.g. 20 x 5-min candles = 6,000 ticks).
 storage:
-  max_ticks_in_memory: 500
+  max_ticks_in_memory: 50000
   keep_predictions_hours: 12
   auto_cleanup_interval: 1800
+  # SQLite durability layer (restart-safe history).
+  persist_enabled: true
+  db_path: "data/otc-predictor.db"
+  persist_ticks_hours: 48     # raw tick retention (~250 MB for 19 markets)
+  persist_candles_days: 120   # aggregated candles retention (tiny)
+  persist_results_days: 365   # trade results retention
+
+# Backtest / live accounting assumptions
+backtest:
+  stake: 10.0
+  payout_rate: 0.85           # FALLBACK only: used when real payout cannot be fetched
+  currency: "USD"             # account currency for Deriv payout proposals
+  real_payout: true           # fetch real payout from Deriv proposal API
+  payout_ttl_seconds: 600     # re-fetch real payouts at most every 10 min
 
 # API Server
 api:
-  host: "0.0.0.0"
+  host: "127.0.0.1"   # local only; put a TLS/auth reverse proxy in front if exposed
   port: 8080
-  enable_cors: true
+  enable_cors: false  # dashboard is served from the same origin
   websocket_enabled: true
   max_connections: 100
 
 # Logging
 logging:
   level: "info"
-  file: "otc-predictor.log"
+  file: "logs/otc-predictor.log"   # rotated at 10 MB, 5 backups
   console: true
 
 # Performance Tracking

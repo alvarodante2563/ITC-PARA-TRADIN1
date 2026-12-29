@@ -70,7 +70,7 @@ func (s *ForexStrategy) AnalyzeWithTimeframe(ticks []types.Tick, inds types.Indi
 
 // isFavorableCondition checks if market conditions are good for trading
 func (s *ForexStrategy) isFavorableCondition(inds types.Indicators, sessionMult float64) bool {
-	// Avoid extreme volatility
+	// Avoid extreme volatility (relative std dev / mean; 0.015 = 1.5%)
 	if inds.Volatility > 0.015 {
 		return false
 	}
@@ -429,8 +429,8 @@ func (s *ForexStrategy) momentumContinuationSignal(ticks []types.Tick, inds type
 
 	// Strong upward momentum
 	if inds.Momentum > 0.010 && inds.RSI > 55 && inds.RSI < 75 {
-		// Check if trend is still valid
-		if inds.EMA9 > inds.EMA21 && inds.TrendStrength > 0.6 {
+		// Check if trend is still valid (TrendStrength is ADX/100; >0.25 = ADX >25)
+		if inds.EMA9 > inds.EMA21 && inds.TrendStrength > 0.25 {
 			confidence := 0.60 * sessionMult
 
 			// Boost for very strong momentum
@@ -447,7 +447,7 @@ func (s *ForexStrategy) momentumContinuationSignal(ticks []types.Tick, inds type
 
 	// Strong downward momentum
 	if inds.Momentum < -0.010 && inds.RSI < 45 && inds.RSI > 25 {
-		if inds.EMA9 < inds.EMA21 && inds.TrendStrength > 0.6 {
+		if inds.EMA9 < inds.EMA21 && inds.TrendStrength > 0.25 {
 			confidence := 0.60 * sessionMult
 
 			if inds.Momentum < -0.015 {

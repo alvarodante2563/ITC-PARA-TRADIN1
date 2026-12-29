@@ -13,6 +13,7 @@ type CombinedStrategy struct {
 	volatilityStrategy *VolatilityStrategy
 	crashBoomStrategy  *CrashBoomStrategy
 	forexStrategy      *ForexStrategy
+	driftStrategy      *DriftStrategy
 	config             types.StrategyConfig
 }
 
@@ -22,6 +23,7 @@ func NewCombinedStrategy(config types.StrategyConfig) *CombinedStrategy {
 		volatilityStrategy: NewVolatilityStrategy(config),
 		crashBoomStrategy:  NewCrashBoomStrategy(config),
 		forexStrategy:      NewForexStrategy(config),
+		driftStrategy:      NewDriftStrategy(config),
 		config:             config,
 	}
 }
@@ -38,6 +40,15 @@ func (s *CombinedStrategy) GeneratePrediction(market string, ticks []types.Tick,
 
 	// Determine market type
 	marketType := s.getMarketType(market)
+
+	// Option A: for Crash/Boom markets the drift strategy REPLACES the
+	// indicator/consensus analysis entirely. The drift (Crash->UP, Boom->DOWN)
+	// is a validated structural edge (82-94% over 5 days, spread-adjusted),
+	// while the previous crash/boom analysis fought it and lost.
+	if marketType == "crash_boom" {
+		return s.driftStrategy.Predict(market, prediction, duration)
+	}
+
 	minRequired := s.getMinimumRequired(duration, marketType)
 
 	if len(ticks) < minRequired {
@@ -171,19 +182,14 @@ func (s *CombinedStrategy) isMarketTradeable(inds types.Indicators, ticks []type
 		}
 	}
 
-	// ✅ ULTRA-RELAXED: Only block absolute market chaos
+	// Volatility is now a dimensionless relative standard deviation
+	// (stdDev/mean), so the same threshold works for EURUSD and USDJPY.
+	maxVolatility := 0.08 // synthetics: 8% relative std dev over 20 candles
 	if marketType == "forex" {
-		// Only block EXTREME volatility (>10% of price)
-		maxVolatility := inds.BBMiddle * 0.10 // Was 0.08
-		if inds.Volatility > maxVolatility {
-			return false
-		}
-	} else {
-		// Synthetics: very high tolerance
-		maxVolatility := inds.BBMiddle * 0.08 // Was 0.06
-		if inds.Volatility > maxVolatility {
-			return false
-		}
+		maxVolatility = 0.05 // forex: 5% relative std dev over 20 candles
+	}
+	if inds.Volatility > maxVolatility {
+		return false
 	}
 
 	return true
@@ -191,11 +197,12 @@ func (s *CombinedStrategy) isMarketTradeable(inds types.Indicators, ticks []type
 
 // getMarketConditionReason returns reason for poor conditions
 func (s *CombinedStrategy) getMarketConditionReason(inds types.Indicators, marketType string) string {
+	limit := 0.08
 	if marketType == "forex" {
-		maxVolatility := inds.BBMiddle * 0.10
-		if inds.Volatility > maxVolatility {
-			return fmt.Sprintf("Extreme market volatility (%.5f) - too dangerous", inds.Volatility)
-		}
+		limit = 0.05
+	}
+	if inds.Volatility > limit {
+		return fmt.Sprintf("Extreme market volatility (%.2f%% relative) - too dangerous", inds.Volatility*100)
 	}
 
 	return "Market conditions too unstable"
@@ -263,8 +270,12 @@ func (s *CombinedStrategy) marketAwareConsensus(signals []types.StrategySignal, 
 		return s.noPrediction(basePrediction, reason)
 	}
 
-	// ✅ ULTRA-LOW threshold: Accept weak signals too
-	minConfidence := 0.52 // Was 0.55 - now MUCH lower
+	// Minimum confidence is read from config (before it was hardcoded to 0.52
+	// and the configured min_confidence was ignored).
+	minConfidence := s.config.MinConfidence
+	if minConfidence <= 0 {
+		minConfidence = 0.50
+	}
 
 	if finalConfidence < minConfidence {
 		reason := fmt.Sprintf("Confidence %.1f%% below %.1f%% minimum",

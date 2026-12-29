@@ -2,12 +2,18 @@ package types
 
 import "time"
 
-// Tick represents a single price point
+// Tick represents a single price point.
+// Epoch is the exchange event time (UTC seconds) and is the ONLY time source
+// used for market logic. ReceivedAt is the local wall-clock time when the
+// tick was received and is used exclusively for feed-lag metrics.
 type Tick struct {
-	Market    string    `json:"market"`
-	Price     float64   `json:"price"`
-	Timestamp time.Time `json:"timestamp"`
-	Epoch     int64     `json:"epoch"`
+	Market     string    `json:"market"`
+	Price      float64   `json:"price"`
+	Bid        float64   `json:"bid,omitempty"`
+	Ask        float64   `json:"ask,omitempty"`
+	Timestamp  time.Time `json:"timestamp"`
+	Epoch      int64     `json:"epoch"`
+	ReceivedAt int64     `json:"received_at,omitempty"`
 }
 
 // Candle represents OHLCV data for timeframe analysis
@@ -45,23 +51,36 @@ type Prediction struct {
 	Confidence   float64    `json:"confidence"`
 	Reason       string     `json:"reason"`
 	CurrentPrice float64    `json:"current_price"`
-	Duration     int        `json:"duration"` // seconds
-	Timestamp    time.Time  `json:"timestamp"`
+	Duration     int        `json:"duration"`     // seconds
+	Timestamp    time.Time  `json:"timestamp"`    // signal generation time (UTC)
+	SignalEpoch  int64      `json:"signal_epoch"` // candle-close epoch the signal belongs to (0 if none)
 	Indicators   Indicators `json:"indicators"`
 	DataPoints   int        `json:"data_points"`
+	// EdgeValidated reports whether the signal carries a validated structural
+	// edge (crash/boom drift). False for volatility/forex, whose indicator
+	// strategy is not validated (win rate below break-even).
+	EdgeValidated bool   `json:"edge_validated"`
+	EdgeNote      string `json:"edge_note,omitempty"`
 }
 
-// PendingPrediction tracks a prediction waiting for outcome
+// PendingPrediction tracks a prediction waiting for outcome.
+// All market timing uses tick epochs (exchange event time), never local clocks.
 type PendingPrediction struct {
-	ID         string
-	Market     string
-	MarketType string
-	Direction  string
-	EntryPrice float64
-	EntryTime  time.Time
-	Duration   int
-	Confidence float64
-	ExpiryTime time.Time
+	ID           string
+	Market       string
+	MarketType   string
+	Direction    string
+	Duration     int
+	Confidence   float64
+	SignalEpoch  int64
+	EntryEpoch   int64
+	EntryPrice   float64
+	EntryBid     float64
+	EntryAsk     float64
+	ExpiryEpoch  int64
+	EntryTime    time.Time
+	PayoutRate   float64
+	PayoutSource string
 }
 
 // TradeResult stores the outcome of a prediction
@@ -72,6 +91,15 @@ type TradeResult struct {
 	Direction    string    `json:"direction"`
 	EntryPrice   float64   `json:"entry_price"`
 	ExitPrice    float64   `json:"exit_price"`
+	EntryEpoch   int64     `json:"entry_epoch"`
+	ExitEpoch    int64     `json:"exit_epoch"`
+	EntryBid     float64   `json:"entry_bid,omitempty"`
+	EntryAsk     float64   `json:"entry_ask,omitempty"`
+	ExitBid      float64   `json:"exit_bid,omitempty"`
+	ExitAsk      float64   `json:"exit_ask,omitempty"`
+	SpreadUsed   bool      `json:"spread_used"`
+	PayoutRate   float64   `json:"payout_rate"`
+	PayoutSource string    `json:"payout_source,omitempty"`
 	EntryTime    time.Time `json:"entry_time"`
 	ExitTime     time.Time `json:"exit_time"`
 	Duration     int       `json:"duration"`
@@ -128,6 +156,16 @@ type Config struct {
 	API              APIConfig        `yaml:"api"`
 	Logging          LoggingConfig    `yaml:"logging"`
 	Tracking         TrackingConfig   `yaml:"tracking"`
+	Backtest         BacktestConfig   `yaml:"backtest"`
+}
+
+// BacktestConfig holds accounting assumptions for simulation and live tracking
+type BacktestConfig struct {
+	Stake            float64 `yaml:"stake"`              // stake per trade in account currency
+	PayoutRate       float64 `yaml:"payout_rate"`        // fallback net profit rate on a win (0.85 = +85%)
+	Currency         string  `yaml:"currency"`           // account currency for Deriv payout proposals
+	RealPayout       bool    `yaml:"real_payout"`        // fetch real payout from Deriv proposal API
+	PayoutTTLSeconds int     `yaml:"payout_ttl_seconds"` // cache TTL for fetched payouts
 }
 
 type DataSourceConfig struct {
@@ -197,9 +235,14 @@ type ForexRisk struct {
 }
 
 type StorageConfig struct {
-	MaxTicksInMemory     int `yaml:"max_ticks_in_memory"`
-	KeepPredictionsHours int `yaml:"keep_predictions_hours"`
-	AutoCleanupInterval  int `yaml:"auto_cleanup_interval"`
+	MaxTicksInMemory     int    `yaml:"max_ticks_in_memory"`
+	KeepPredictionsHours int    `yaml:"keep_predictions_hours"`
+	AutoCleanupInterval  int    `yaml:"auto_cleanup_interval"`
+	PersistEnabled       bool   `yaml:"persist_enabled"`      // write ticks/candles/results to SQLite
+	DBPath               string `yaml:"db_path"`              // SQLite file location
+	PersistTicksHours    int    `yaml:"persist_ticks_hours"`  // raw tick retention
+	PersistCandlesDays   int    `yaml:"persist_candles_days"` // aggregated candle retention
+	PersistResultsDays   int    `yaml:"persist_results_days"` // trade result retention
 }
 
 type APIConfig struct {

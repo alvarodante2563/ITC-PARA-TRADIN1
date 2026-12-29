@@ -5,9 +5,11 @@ import (
 	"log"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"otc-predictor/internal/persistence"
 	"otc-predictor/internal/predictor"
 	"otc-predictor/internal/storage"
 	"otc-predictor/internal/tracker"
@@ -17,18 +19,36 @@ import (
 	"github.com/gofiber/websocket/v2"
 )
 
+// staleTickSeconds is how long a market may go without a tick before it is
+// considered stale (forex ticks are sparse outside peak sessions).
+const staleTickSeconds = 150
+
 // Handler handles HTTP requests
 type Handler struct {
 	engine  *predictor.Engine
 	storage *storage.MemoryStorage
 	tracker *tracker.ResultTracker
+	db      *persistence.DB // optional (nil = persistence disabled)
 
 	// 🔧 PERFORMANCE: Cache for batch analysis
 	analysisCache map[string]*CachedAnalysis
 	cacheMu       sync.RWMutex
 	cacheExpiry   time.Duration
 	lastCleanup   time.Time
+
+	// Backtest result cache (backtests are CPU-heavy; serve repeats cheaply)
+	backtestCache   map[string]*CachedBacktest
+	backtestCacheMu sync.Mutex
 }
+
+// CachedBacktest is a cached backtest response.
+type CachedBacktest struct {
+	Result    predictor.BacktestResult
+	Timestamp time.Time
+}
+
+// SetDB attaches the persistence layer (optional) for metrics endpoints.
+func (h *Handler) SetDB(db *persistence.DB) { h.db = db }
 
 // 🔧 PERFORMANCE: Cache entry for market analysis
 type CachedAnalysis struct {
@@ -56,6 +76,7 @@ func NewHandler(engine *predictor.Engine, storage *storage.MemoryStorage, tracke
 		analysisCache: make(map[string]*CachedAnalysis),
 		cacheExpiry:   30 * time.Second, // Cache for 30 seconds
 		lastCleanup:   time.Now(),
+		backtestCache: make(map[string]*CachedBacktest),
 	}
 }
 
@@ -269,8 +290,16 @@ func (h *Handler) GetBestMarkets(c *fiber.Ctx) error {
 		"mode":           mode,
 		"duration":       duration,
 		"timestamp":      time.Now(),
-		"cache_used":     fmt.Sprintf("%.1f%%", float64(cacheHits)/float64(processed)*100),
+		"cache_used":     fmt.Sprintf("%.1f%%", cacheUsagePct(cacheHits, processed)),
 	})
+}
+
+// cacheUsagePct avoids "NaN%" when no market produced a prediction.
+func cacheUsagePct(hits, processed int) float64 {
+	if processed <= 0 {
+		return 0
+	}
+	return float64(hits) / float64(processed) * 100
 }
 
 // calculateQualityScore computes a 0-100 quality score for a prediction
@@ -378,7 +407,7 @@ func getMarketType(market string) string {
 
 // GetPrediction handles GET /predict/:market/:duration
 func (h *Handler) GetPrediction(c *fiber.Ctx) error {
-	market := c.Params("market")
+	market := strings.Clone(c.Params("market"))
 	durationStr := c.Params("duration")
 
 	duration, err := strconv.Atoi(durationStr)
@@ -415,7 +444,7 @@ func (h *Handler) GetAllPredictions(c *fiber.Ctx) error {
 
 // GetStats handles GET /stats/:market
 func (h *Handler) GetStats(c *fiber.Ctx) error {
-	market := c.Params("market")
+	market := strings.Clone(c.Params("market"))
 	stats := h.engine.GetStats(market)
 	return c.JSON(stats)
 }
@@ -430,16 +459,29 @@ func (h *Handler) GetAllStats(c *fiber.Ctx) error {
 func (h *Handler) GetMarkets(c *fiber.Ctx) error {
 	markets := h.storage.GetActiveMarkets()
 	response := make([]fiber.Map, len(markets))
+	// Compare like with like: local now corrected by the feed clock skew.
+	nowEpoch := h.storage.FeedNow()
 
 	for i, market := range markets {
 		tickCount := h.storage.GetTickCount(market)
 		latestPrice := h.storage.GetLatestPrice(market)
+		lastEpoch := h.storage.GetLatestEpoch(market)
+		age := int64(0)
+		if lastEpoch > 0 {
+			age = nowEpoch - lastEpoch
+			if age < 0 {
+				age = 0
+			}
+		}
 
 		response[i] = fiber.Map{
-			"market":       market,
-			"tick_count":   tickCount,
-			"latest_price": latestPrice,
-			"active":       tickCount > 0,
+			"market":           market,
+			"tick_count":       tickCount,
+			"latest_price":     latestPrice,
+			"last_tick_unix":   lastEpoch,
+			"tick_age_seconds": age,
+			"stale":            lastEpoch == 0 || age > staleTickSeconds,
+			"active":           tickCount > 0,
 		}
 	}
 
@@ -450,18 +492,133 @@ func (h *Handler) GetMarkets(c *fiber.Ctx) error {
 func (h *Handler) Health(c *fiber.Ctx) error {
 	markets := h.storage.GetActiveMarkets()
 
+	// Compare like with like: local now corrected by the feed clock skew.
+	nowEpoch := h.storage.FeedNow()
+	maxLag := int64(0)
+	stale := 0
+	for _, market := range markets {
+		lastEpoch := h.storage.GetLatestEpoch(market)
+		if lastEpoch == 0 {
+			stale++
+			continue
+		}
+		lag := nowEpoch - lastEpoch
+		if lag < 0 {
+			lag = 0
+		}
+		if lag > maxLag {
+			maxLag = lag
+		}
+		if lag > staleTickSeconds {
+			stale++
+		}
+	}
+
+	resp := fiber.Map{
+		"status":            "ok",
+		"timestamp":         time.Now().UTC(),
+		"active_markets":    len(markets),
+		"stale_markets":     stale,
+		"feed_lag_seconds":  maxLag,
+		"feed_skew_seconds": h.storage.GetFeedSkew(),
+		"markets":           markets,
+	}
+	if h.db != nil {
+		queued, written, dropped, queueLen := h.db.Counters()
+		resp["persistence"] = fiber.Map{
+			"enabled":      true,
+			"queued":       queued,
+			"written":      written,
+			"dropped":      dropped,
+			"queue_length": queueLen,
+		}
+	}
+	return c.JSON(resp)
+}
+
+// Live handles GET /live (liveness probe: the process is up)
+func (h *Handler) Live(c *fiber.Ctx) error {
+	return c.JSON(fiber.Map{"status": "alive", "timestamp": time.Now().UTC()})
+}
+
+// Ready handles GET /ready (readiness: collector connected with fresh ticks)
+func (h *Handler) Ready(c *fiber.Ctx) error {
+	markets := h.storage.GetActiveMarkets()
+	nowEpoch := h.storage.FeedNow()
+
+	fresh := 0
+	for _, market := range markets {
+		lastEpoch := h.storage.GetLatestEpoch(market)
+		if lastEpoch > 0 && nowEpoch-lastEpoch <= staleTickSeconds {
+			fresh++
+		}
+	}
+
+	if fresh == 0 {
+		return c.Status(503).JSON(fiber.Map{
+			"status":         "not_ready",
+			"active_markets": len(markets),
+			"fresh_markets":  fresh,
+		})
+	}
 	return c.JSON(fiber.Map{
-		"status":         "ok",
-		"timestamp":      time.Now(),
+		"status":         "ready",
 		"active_markets": len(markets),
-		"markets":        markets,
+		"fresh_markets":  fresh,
 	})
+}
+
+// Metrics handles GET /metrics (operational metrics for monitoring)
+func (h *Handler) Metrics(c *fiber.Ctx) error {
+	markets := h.storage.GetActiveMarkets()
+	nowEpoch := h.storage.FeedNow()
+
+	perMarket := make([]fiber.Map, 0, len(markets))
+	totalTicks := 0
+	for _, market := range markets {
+		tickCount := h.storage.GetTickCount(market)
+		lastEpoch := h.storage.GetLatestEpoch(market)
+		age := int64(-1)
+		if lastEpoch > 0 {
+			age = nowEpoch - lastEpoch
+			if age < 0 {
+				age = 0
+			}
+		}
+		totalTicks += tickCount
+		perMarket = append(perMarket, fiber.Map{
+			"market":           market,
+			"ticks":            tickCount,
+			"last_tick_unix":   lastEpoch,
+			"tick_age_seconds": age,
+			"stale":            age > staleTickSeconds,
+		})
+	}
+
+	metrics := fiber.Map{
+		"timestamp":         time.Now().UTC(),
+		"active_markets":    len(markets),
+		"total_ticks_mem":   totalTicks,
+		"feed_skew_seconds": h.storage.GetFeedSkew(),
+		"markets":           perMarket,
+	}
+	if h.db != nil {
+		queued, written, dropped, queueLen := h.db.Counters()
+		metrics["persistence"] = fiber.Map{
+			"enabled":      true,
+			"queued":       queued,
+			"written":      written,
+			"dropped":      dropped,
+			"queue_length": queueLen,
+		}
+	}
+	return c.JSON(metrics)
 }
 
 // WebSocketHandler handles WebSocket connections for real-time predictions
 // ✅ OPTIMIZED: Updates every 10 seconds (6 requests/minute - within new limit)
 func (h *Handler) WebSocketHandler(c *websocket.Conn) {
-	market := c.Params("market")
+	market := strings.Clone(c.Params("market"))
 	durationStr := c.Query("duration", "60")
 
 	duration, err := strconv.Atoi(durationStr)
@@ -476,7 +633,15 @@ func (h *Handler) WebSocketHandler(c *websocket.Conn) {
 		log.Printf("📡 WebSocket disconnected: %s", market)
 	}()
 
-	// ✅ FIXED: Send predictions every 10 seconds (6/min - within new 10/min limit)
+	// Hardening: refresh the read deadline on every pong so dead connections
+	// are detected and closed instead of accumulating.
+	c.SetPongHandler(func(appData string) error {
+		_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
+		return nil
+	})
+	_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
+
+	// Send predictions every 10 seconds (6/min - within the rate limit)
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 
@@ -512,9 +677,132 @@ func (h *Handler) WebSocketHandler(c *websocket.Conn) {
 
 // GetResults handles GET /results/:market
 func (h *Handler) GetResults(c *fiber.Ctx) error {
-	market := c.Params("market")
+	market := strings.Clone(c.Params("market"))
 	results := h.storage.GetResults(market)
 	return c.JSON(results)
+}
+
+// GetIndicatorHistory handles GET /indicators/:market/:duration?limit=100
+func (h *Handler) GetIndicatorHistory(c *fiber.Ctx) error {
+	market := strings.Clone(c.Params("market"))
+	duration, err := strconv.Atoi(c.Params("duration"))
+	if err != nil || duration < 30 || duration > 3600 {
+		return c.Status(400).JSON(fiber.Map{
+			"error": "Invalid duration (must be between 30-3600 seconds)",
+		})
+	}
+	limit, err := strconv.Atoi(c.Query("limit", "100"))
+	if err != nil || limit < 1 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	return c.JSON(h.engine.GetIndicatorHistory(market, duration, limit))
+}
+
+// RunBacktest handles GET /backtest/:market/:duration?limit=100&walkforward=5
+func (h *Handler) RunBacktest(c *fiber.Ctx) error {
+	market := strings.Clone(c.Params("market"))
+	duration, err := strconv.Atoi(c.Params("duration"))
+	if err != nil || duration < 30 || duration > 3600 {
+		return c.Status(400).JSON(fiber.Map{
+			"error": "Invalid duration (must be between 30-3600 seconds)",
+		})
+	}
+	limit, err := strconv.Atoi(c.Query("limit", "100"))
+	if err != nil || limit < 1 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	folds, err := strconv.Atoi(c.Query("walkforward", "0"))
+	if err != nil || folds < 0 {
+		folds = 0
+	}
+	if folds > 20 {
+		folds = 20
+	}
+
+	// Backtests are CPU-heavy: cache the result for 30 seconds per key.
+	cacheKey := fmt.Sprintf("%s|%d|%d|%d", market, duration, limit, folds)
+	h.backtestCacheMu.Lock()
+	if cached, ok := h.backtestCache[cacheKey]; ok && time.Since(cached.Timestamp) < 30*time.Second {
+		h.backtestCacheMu.Unlock()
+		return c.JSON(cached.Result)
+	}
+	h.backtestCacheMu.Unlock()
+
+	var result predictor.BacktestResult
+	if folds > 0 {
+		result = h.engine.BacktestWalkforward(market, duration, limit, folds)
+	} else {
+		result = h.engine.Backtest(market, duration, limit)
+	}
+
+	h.backtestCacheMu.Lock()
+	h.backtestCache[cacheKey] = &CachedBacktest{Result: result, Timestamp: time.Now()}
+	// Keep the cache small.
+	if len(h.backtestCache) > 64 {
+		for key := range h.backtestCache {
+			delete(h.backtestCache, key)
+			break
+		}
+	}
+	h.backtestCacheMu.Unlock()
+
+	return c.JSON(result)
+}
+
+// GetDrift handles GET /drift/:market/:duration — full-history directional
+// drift analysis using the persisted continuous candle backbone. Read-only.
+func (h *Handler) GetDrift(c *fiber.Ctx) error {
+	market := strings.Clone(c.Params("market"))
+	duration, err := strconv.Atoi(c.Params("duration"))
+	if err != nil || duration < 30 || duration > 3600 {
+		return c.Status(400).JSON(fiber.Map{
+			"error": "Invalid duration (must be between 30-3600 seconds)",
+		})
+	}
+	result, err := predictor.AnalyzeDrift(h.db, market, duration)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(result)
+}
+
+// GetOptimizeDuration handles GET /optimize/:market?durations=30,60,120,180,300
+// — compares durations for a market and reports the best one.
+func (h *Handler) GetOptimizeDuration(c *fiber.Ctx) error {
+	market := strings.Clone(c.Params("market"))
+	durations := []int{30, 60, 120, 180, 300}
+	if q := c.Query("durations", ""); q != "" {
+		parsed := []int{}
+		for _, part := range strings.Split(q, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			if err == nil && n >= 30 && n <= 3600 {
+				parsed = append(parsed, n)
+			}
+		}
+		if len(parsed) > 0 {
+			durations = parsed
+		}
+	}
+	return c.JSON(h.engine.OptimizeDuration(market, durations))
+}
+
+// GetDecision handles GET /decision/:market/:duration — final trade
+// recommendation (UP/DOWN/NO_TRADE) with probability. Decision-support only.
+func (h *Handler) GetDecision(c *fiber.Ctx) error {
+	market := strings.Clone(c.Params("market"))
+	duration, err := strconv.Atoi(c.Params("duration"))
+	if err != nil || duration < 30 || duration > 3600 {
+		return c.Status(400).JSON(fiber.Map{
+			"error": "Invalid duration (must be between 30-3600 seconds)",
+		})
+	}
+	return c.JSON(predictor.Decide(h.db, market, duration))
 }
 
 // GetPerformanceSummary handles GET /performance

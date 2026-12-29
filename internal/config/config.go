@@ -82,17 +82,13 @@ func setDefaults(config *types.Config) {
 
 	// API defaults
 	if config.API.Host == "" {
-		config.API.Host = "0.0.0.0"
+		config.API.Host = "127.0.0.1"
 	}
 	if config.API.Port == 0 {
 		config.API.Port = 8080
 	}
-	if !config.API.EnableCORS {
-		config.API.EnableCORS = true
-	}
-	if !config.API.WebSocketEnabled {
-		config.API.WebSocketEnabled = true
-	}
+	// NOTE: EnableCORS has no forced default; the dashboard is served from the
+	// same origin, so CORS stays off unless explicitly enabled in config.
 	if config.API.MaxConnections == 0 {
 		config.API.MaxConnections = 50
 	}
@@ -178,7 +174,32 @@ func setDefaults(config *types.Config) {
 
 	// Storage defaults
 	if config.Storage.MaxTicksInMemory == 0 {
-		config.Storage.MaxTicksInMemory = 500
+		config.Storage.MaxTicksInMemory = 50000
+	}
+	if config.Storage.DBPath == "" {
+		config.Storage.DBPath = "data/otc-predictor.db"
+	}
+	if config.Storage.PersistTicksHours <= 0 {
+		config.Storage.PersistTicksHours = 48
+	}
+	if config.Storage.PersistCandlesDays <= 0 {
+		config.Storage.PersistCandlesDays = 120
+	}
+	if config.Storage.PersistResultsDays <= 0 {
+		config.Storage.PersistResultsDays = 365
+	}
+	// Backtest defaults
+	if config.Backtest.Stake <= 0 {
+		config.Backtest.Stake = 10
+	}
+	if config.Backtest.PayoutRate <= 0 || config.Backtest.PayoutRate >= 1 {
+		config.Backtest.PayoutRate = 0.85
+	}
+	if config.Backtest.Currency == "" {
+		config.Backtest.Currency = "USD"
+	}
+	if config.Backtest.PayoutTTLSeconds <= 0 {
+		config.Backtest.PayoutTTLSeconds = 600
 	}
 	if config.Storage.KeepPredictionsHours == 0 {
 		config.Storage.KeepPredictionsHours = 12
