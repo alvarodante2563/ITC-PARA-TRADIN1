@@ -10,6 +10,7 @@ import (
 
 	"otc-predictor/internal/persistence"
 	"otc-predictor/internal/predictor"
+	"otc-predictor/internal/signals"
 	"otc-predictor/internal/storage"
 	"otc-predictor/internal/tracker"
 	"otc-predictor/pkg/types"
@@ -70,6 +71,9 @@ func NewServer(
 
 // SetPersistence attaches the persistence layer to the handlers (optional).
 func (s *Server) SetPersistence(db *persistence.DB) { s.handler.SetDB(db) }
+
+// SetSignalEngine attaches the Boom & Crash signal agent to the handlers (optional).
+func (s *Server) SetSignalEngine(se *signals.Engine) { s.handler.SetSignalEngine(se) }
 
 // rateLimitMiddleware applies a simple per-IP fixed-window rate limit to API
 // requests. The dashboard polls a handful of endpoints; 300 req/min per IP is
@@ -145,6 +149,10 @@ func (s *Server) SetupRoutes() {
 
 	// Final trade recommendation (decision-support, read-only)
 	api.Get("/decision/:market/:duration", s.handler.GetDecision)
+
+	// 🚨 Boom & Crash entry-signal agent (read-only): live signals + history
+	api.Get("/signals", s.handler.GetSignals)
+	api.Get("/signals/history", s.handler.GetSignalHistory)
 
 	// Operational metrics
 	api.Get("/metrics", s.handler.Metrics)

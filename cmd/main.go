@@ -16,6 +16,7 @@ import (
 	"otc-predictor/internal/payout"
 	"otc-predictor/internal/persistence"
 	"otc-predictor/internal/predictor"
+	"otc-predictor/internal/signals"
 	"otc-predictor/internal/storage"
 	"otc-predictor/internal/tracker"
 	"otc-predictor/pkg/types"
@@ -114,6 +115,15 @@ func main() {
 	server := api.NewServer(engine, store, resultTracker, cfg.API)
 	server.SetPersistence(db)
 
+	// 🚨 Boom & Crash entry-signal agent (read-only advisor; never executes)
+	sigEnabled := cfg.Signals.Enabled
+	sigStop := make(chan struct{})
+	if sigEnabled {
+		sigEngine := signals.NewEngine(store, db, cfg.Signals, cfg.Strategy, cfg.Markets)
+		server.SetSignalEngine(sigEngine)
+		go sigEngine.Run(sigStop)
+	}
+
 	go func() {
 		if err := server.Start(); err != nil {
 			log.Fatalf("❌ Failed to start API server: %v", err)
@@ -131,6 +141,11 @@ func main() {
 	<-quit
 
 	log.Println("\n🛑 Shutting down gracefully...")
+
+	// Stop the signal agent first
+	if sigEnabled {
+		close(sigStop)
+	}
 
 	// Stop collector first so no new ticks arrive
 	otcCollector.Stop()

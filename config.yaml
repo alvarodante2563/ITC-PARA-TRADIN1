@@ -122,6 +122,26 @@ storage:
   persist_candles_days: 120   # aggregated candles retention (tiny)
   persist_results_days: 365   # trade results retention
 
+# 🚨 Entry-signal agent (Boom & Crash)
+# Emits two SEPARATE signal families on the dashboard (/api/signals):
+#   DRIFT (validated): structural drift confirmed by the live tape — the only
+#          edge validated by data for crash/boom (82-94% gross, 14/14 days).
+#   SPIKE (experimental): spike-timing window open — NOT validated, purely
+#          informational. Spikes are inherent losses (2-12%).
+# The agent only reports; it never executes. The decision is yours.
+signals:
+  enabled: true
+  duration: 30                  # optimal duration for the validated drift
+  markets: []                   # empty = all boom/crash markets from config
+  poll_seconds: 10              # agent cycle
+  decision_cache_seconds: 120   # viability verdict is reused for this long
+  drift_cooldown_seconds: 600   # min gap between DRIFT signals per market
+  spike_enabled: true           # experimental spike-timing signals on/off
+  spike_cooldown_seconds: 120   # min gap between SPIKE signals per market
+  alignment_lookback: 12        # 5s candles to confirm live alignment (12 = 1 min)
+  alignment_min_rate: 0.65      # min fraction of those candles in drift direction
+  max_history: 300              # signals kept in memory
+
 # Backtest / live accounting assumptions
 backtest:
   stake: 10.0

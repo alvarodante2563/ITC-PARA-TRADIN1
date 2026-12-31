@@ -855,6 +855,30 @@
             </div>
         </div>
 
+        <!-- 🚨 Signal Agent Panel (Boom & Crash) -->
+        <div class="indicator-panel" id="signalsPanel">
+            <div class="indicator-header">
+                <div class="indicator-title">
+                    <span class="live-indicator"></span>
+                    🚨 Señales en vivo — Boom &amp; Crash
+                </div>
+                <div style="color: #64748b; font-size: 0.95em; font-weight: 600;">
+                    DRIFT = deriva validada ✅ · SPIKE = timing experimental ⚠️ · auto 5s
+                </div>
+            </div>
+            <div id="signalsStatus" class="indicator-table-wrap" style="margin-bottom:10px;">
+                <div class="indicator-empty">Cargando estado del agente…</div>
+            </div>
+            <div id="signalsHistory" class="indicator-table-wrap" style="max-height:360px;overflow-y:auto;">
+                <div class="indicator-empty">Esperando señales…</div>
+            </div>
+            <div class="backtest-summary">
+                El agente solo reporta: nunca ejecuta. La decisión y la entrada son tuyas.
+                DRIFT = borde estructural validado (crash→UP · boom→DOWN, 82-94%) confirmado por las velas en vivo.
+                SPIKE = ventana de spike cerca, <strong>sin ventaja validada</strong> (los spikes son pérdidas inherenciales 2-12%).
+            </div>
+        </div>
+
         <!-- Technical Indicators & Backtest Panel -->
         <div class="indicator-panel">
             <div class="indicator-header">
@@ -1622,10 +1646,100 @@
             }
         }
 
+        // 🚨 Signal agent (Boom & Crash): DRIFT validated + SPIKE experimental
+        function escSig(s) {
+            return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function (c) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+            });
+        }
+
+        async function loadSignals() {
+            try {
+                const res = await fetch('/api/signals?limit=60');
+                if (!res.ok) return; // agent disabled or API error: leave panel as-is
+                const data = await res.json();
+                renderSignalsStatus(data.status || []);
+                renderSignalsHistory(data.signals || []);
+            } catch (e) {
+                console.error('Error loading signals:', e);
+            }
+        }
+
+        function renderSignalsStatus(status) {
+            const el = document.getElementById('signalsStatus');
+            if (!el) return;
+            if (!status.length) {
+                el.innerHTML = '<div class="indicator-empty">El agente todavía no tiene estado (revisa signals.enabled en config.yaml).</div>';
+                return;
+            }
+            el.innerHTML = status.map(function (st) {
+                const dirColor = st.drift_direction === 'UP' ? '#4ade80' : (st.drift_direction === 'DOWN' ? '#f87171' : '#94a3b8');
+                const arrow = st.drift_direction === 'UP' ? '⬆️' : (st.drift_direction === 'DOWN' ? '⬇️' : '•');
+                const viab = st.viable
+                    ? '<span style="color:#4ade80;font-weight:700;">VIABLE ✅</span>'
+                    : '<span style="color:#94a3b8;font-weight:700;">no viable</span>';
+                const align = st.aligned
+                    ? '<span style="color:#4ade80;">alineada ✓</span>'
+                    : '<span style="color:#94a3b8;">sin alinear</span>';
+                const spike = st.spike_window
+                    ? '<span style="color:#fbbf24;font-weight:700;">⚠️ SPIKE ' + (st.spike_direction === 'UP' ? '⬆️' : '⬇️') + ' (experimental)</span>'
+                    : '';
+                const stale = st.stale ? '<span style="color:#f87171;font-weight:700;">feed viejo</span>' : '';
+                return '<div style="display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;padding:6px 10px;border-bottom:1px solid rgba(148,163,184,.15);">' +
+                    '<strong style="min-width:135px;">💥 ' + escSig(st.market) + '</strong>' +
+                    '<span>' + viab + '</span>' +
+                    '<span style="color:' + dirColor + ';font-weight:800;">' + arrow + ' ' + escSig(st.drift_direction || '—') + '</span>' +
+                    '<span>deriva ' + Number(st.probability || 0).toFixed(1) + '%</span>' +
+                    '<span>EV ' + (Number(st.expectancy || 0) >= 0 ? '+' : '') + Number(st.expectancy || 0).toFixed(2) + '/u</span>' +
+                    '<span>' + (st.stable_days || 0) + '/' + (st.total_days || 0) + ' días</span>' +
+                    '<span>' + align + ' (' + (Number(st.live_rate || 0) * 100).toFixed(0) + '% velas)</span>' +
+                    spike + stale +
+                    '<span style="color:#64748b;">@ ' + Number(st.price || 0).toFixed(2) + '</span>' +
+                    '</div>';
+            }).join('');
+        }
+
+        function renderSignalsHistory(signals) {
+            const el = document.getElementById('signalsHistory');
+            if (!el) return;
+            if (!signals.length) {
+                el.innerHTML = '<div class="indicator-empty">Sin señales todavía. Una DRIFT aparece cuando la deriva validada se confirma en vivo; una SPIKE cuando se abre la ventana de spike (experimental).</div>';
+                return;
+            }
+            el.innerHTML = signals.map(function (s) {
+                const isDrift = s.type === 'DRIFT';
+                const typeBadge = isDrift
+                    ? '<span style="background:#065f46;color:#d1fae5;padding:2px 8px;border-radius:10px;font-weight:700;font-size:.85em;">DRIFT ✅ validada</span>'
+                    : '<span style="background:#78350f;color:#fef3c7;padding:2px 8px;border-radius:10px;font-weight:700;font-size:.85em;">SPIKE ⚠️ experimental</span>';
+                const dir = s.direction === 'UP'
+                    ? '<span style="color:#4ade80;font-weight:800;">⬆️ UP (al alza)</span>'
+                    : '<span style="color:#f87171;font-weight:800;">⬇️ DOWN (a la baja)</span>';
+                const t = new Date(s.timestamp).toLocaleTimeString();
+                const prob = isDrift ? Number(s.probability || 0).toFixed(1) + '%' : '—';
+                const ev = isDrift ? ((Number(s.expectancy || 0) >= 0 ? '+' : '') + Number(s.expectancy || 0).toFixed(2) + '/u') : '—';
+                return '<div style="padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.15);">' +
+                    '<div style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;">' +
+                    '<span style="color:#94a3b8;min-width:85px;">🕐 ' + t + '</span>' +
+                    typeBadge +
+                    '<strong>💥 ' + escSig(s.market) + '</strong>' +
+                    dir +
+                    '<span>deriva ' + prob + '</span>' +
+                    '<span>EV ' + ev + '</span>' +
+                    '<span>conf ' + Number(s.confidence || 0).toFixed(0) + '%</span>' +
+                    '<span style="color:#64748b;">@ ' + Number(s.price || 0).toFixed(2) + '</span>' +
+                    '<span style="color:#64748b;">⏱ ' + s.duration + 's</span>' +
+                    '</div>' +
+                    '<div style="margin-top:4px;color:#cbd5e1;font-size:.92em;">' + escSig(s.reason) + '</div>' +
+                    (s.note ? '<div style="margin-top:2px;color:#94a3b8;font-size:.85em;font-style:italic;">' + escSig(s.note) + '</div>' : '') +
+                    '</div>';
+            }).join('');
+        }
+
         // Initialize: wait for markets before populating the indicator selects
         (async function init() {
             await selectMode('forex');
             updateFeedStatus();
+            loadSignals();
             window.addEventListener('resize', () => renderIndicatorChart(lastIndicatorPoints));
         })();
 
@@ -1635,6 +1749,7 @@
         setInterval(loadIndicatorHistory, 30000); // 30 seconds for indicator history
         setInterval(loadBacktest, 120000); // 2 minutes for the historical backtest
         setInterval(updateFeedStatus, 30000); // 30 seconds for feed freshness
+        setInterval(loadSignals, 5000); // 5 seconds for the signal agent panel
     </script>
 </body>
 </html>

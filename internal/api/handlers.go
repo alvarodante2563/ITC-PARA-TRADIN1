@@ -11,6 +11,7 @@ import (
 
 	"otc-predictor/internal/persistence"
 	"otc-predictor/internal/predictor"
+	"otc-predictor/internal/signals"
 	"otc-predictor/internal/storage"
 	"otc-predictor/internal/tracker"
 	"otc-predictor/pkg/types"
@@ -29,6 +30,7 @@ type Handler struct {
 	storage *storage.MemoryStorage
 	tracker *tracker.ResultTracker
 	db      *persistence.DB // optional (nil = persistence disabled)
+	sigEng  *signals.Engine // optional (nil = signal agent disabled)
 
 	// 🔧 PERFORMANCE: Cache for batch analysis
 	analysisCache map[string]*CachedAnalysis
@@ -49,6 +51,61 @@ type CachedBacktest struct {
 
 // SetDB attaches the persistence layer (optional) for metrics endpoints.
 func (h *Handler) SetDB(db *persistence.DB) { h.db = db }
+
+// SetSignalEngine attaches the Boom & Crash signal agent (optional).
+func (h *Handler) SetSignalEngine(se *signals.Engine) { h.sigEng = se }
+
+// GetSignals handles GET /signals — the signal agent's live state:
+// recent signals (DRIFT validated / SPIKE experimental) + per-market status.
+func (h *Handler) GetSignals(c *fiber.Ctx) error {
+	if h.sigEng == nil {
+		return c.Status(503).JSON(fiber.Map{"error": "agente de señales desactivado (signals.enabled=false)"})
+	}
+	limit, _ := strconv.Atoi(c.Query("limit", "100"))
+	typ := strings.Clone(c.Query("type", ""))
+	if typ != "" {
+		typ = strings.ToUpper(typ)
+		if typ != signals.TypeDrift && typ != signals.TypeSpike {
+			return c.Status(400).JSON(fiber.Map{"error": "type debe ser DRIFT o SPIKE"})
+		}
+	}
+	return c.JSON(fiber.Map{
+		"enabled":    true,
+		"markets":    h.sigEng.Markets(),
+		"duration":   h.sigEng.Duration(),
+		"signals":    h.sigEng.History(limit, typ),
+		"status":     h.sigEng.Status(),
+		"updated_at": time.Now().UTC(),
+	})
+}
+
+// GetSignalHistory handles GET /signals/history?limit=N&type=DRIFT|SPIKE —
+// signal history only (newest first).
+func (h *Handler) GetSignalHistory(c *fiber.Ctx) error {
+	if h.sigEng == nil {
+		return c.Status(503).JSON(fiber.Map{"error": "agente de señales desactivado (signals.enabled=false)"})
+	}
+	limit, _ := strconv.Atoi(c.Query("limit", "100"))
+	if limit < 1 {
+		limit = 100
+	}
+	if limit > 300 {
+		limit = 300
+	}
+	typ := strings.Clone(c.Query("type", ""))
+	if typ != "" {
+		typ = strings.ToUpper(typ)
+		if typ != signals.TypeDrift && typ != signals.TypeSpike {
+			return c.Status(400).JSON(fiber.Map{"error": "type debe ser DRIFT o SPIKE"})
+		}
+	}
+	history := h.sigEng.History(limit, typ)
+	return c.JSON(fiber.Map{
+		"signals":    history,
+		"count":      len(history),
+		"updated_at": time.Now().UTC(),
+	})
+}
 
 // 🔧 PERFORMANCE: Cache entry for market analysis
 type CachedAnalysis struct {

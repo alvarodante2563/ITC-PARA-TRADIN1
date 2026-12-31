@@ -157,6 +157,31 @@ type Config struct {
 	Logging          LoggingConfig    `yaml:"logging"`
 	Tracking         TrackingConfig   `yaml:"tracking"`
 	Backtest         BacktestConfig   `yaml:"backtest"`
+	Signals          SignalsConfig    `yaml:"signals"`
+}
+
+// SignalsConfig controls the entry-signal agent for Boom & Crash markets.
+// Two signal families, always kept separate and honestly labelled:
+//   - DRIFT (validated): emitted when the structural drift verdict (full
+//     history, positive expectancy) is confirmed by the live tape. This is the
+//     only edge validated by data for crash/boom.
+//   - SPIKE (experimental): spike-timing proximity (spike window open). NOT
+//     validated — spikes are inherent losses; the signal is informational only.
+//
+// The agent never executes anything: it only reports. The decision is the
+// user's.
+type SignalsConfig struct {
+	Enabled              bool     `yaml:"enabled"`
+	Duration             int      `yaml:"duration"`               // trade duration in seconds (default 30)
+	Markets              []string `yaml:"markets"`                // empty = every boom/crash market in config
+	PollSeconds          int      `yaml:"poll_seconds"`           // agent cycle (default 10)
+	DecisionCacheSeconds int      `yaml:"decision_cache_seconds"` // reuse the viability verdict (default 120)
+	DriftCooldownSeconds int      `yaml:"drift_cooldown_seconds"` // min gap between DRIFT signals per market (default 600)
+	SpikeEnabled         bool     `yaml:"spike_enabled"`          // emit experimental spike-timing signals
+	SpikeCooldownSeconds int      `yaml:"spike_cooldown_seconds"` // min gap between SPIKE signals per market (default 120)
+	AlignmentLookback    int      `yaml:"alignment_lookback"`     // 5s candles used to confirm live alignment (default 12)
+	AlignmentMinRate     float64  `yaml:"alignment_min_rate"`     // min fraction of those candles in the drift direction (default 0.65)
+	MaxHistory           int      `yaml:"max_history"`            // signals kept in memory (default 300)
 }
 
 // BacktestConfig holds accounting assumptions for simulation and live tracking
